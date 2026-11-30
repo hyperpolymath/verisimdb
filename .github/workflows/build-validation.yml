@@ -63,7 +63,7 @@ jobs:
           otp-version: "27"
       - name: Build the NIF
         run: |
-          cargo build -p verisim-nif
+          cargo build --locked -p verisim-nif
           mkdir -p elixir-orchestration/priv/native
           cp target/debug/libverisim_nif.so elixir-orchestration/priv/native/
       - name: Run the NIF tests against the built library
