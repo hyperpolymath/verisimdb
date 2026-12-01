@@ -9,9 +9,11 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
-=== Removed — dead `deny.toml` ignore for RUSTSEC-2026-0543 (2026-11-30)
+=== Added — the compiled NIF is now tested inside the BEAM (2026-11-30)
 
-- The dated ignore for chrono's "unmaintained" advisory (#354, 2026-11-17) met its own removal condition when #356 removed chrono from the workspace. `cargo deny` reported it as `advisory-not-detected`, so it suppressed nothing. Removed, and the closure in `SECURITY-ADVISORIES.adoc` updated. `cargo deny check advisories bans licenses sources` passes with default features and with `--all-features`.
+- *`elixir-orchestration/test/verisim/nif_bridge_loaded_test.exs`* (new, tag `:nif`) loads the real `libverisim_nif.so` and checks every operation returns exactly `{:error, :not_implemented}`. The pure-Elixir fallback answers `{:error, :nif_not_loaded}`, so the exact atom proves the compiled Rust NIF ran. Until now the NIF had never been executed under test: CI never built it, so the existing transport tests only reached the fallback. This pins the fail-loudly property that replaced the old fake-success NIF (silent data loss).
+- *CI*: new job "NIF loads in the BEAM" in `build-validation.yml` builds the cdylib, places it in `priv/native/` and runs `mix test --only nif` with `VERISIM_REQUIRE_NIF=1`, so a missing library fails the job instead of skipping it. No new actions; `actions.lock` is unchanged.
+- *`test_helper.exs`*: `:nif` tests run automatically when the library is present and are excluded otherwise; `priv/native/` is git-ignored.
 
 === Changed — chrono replaced by `time` via `verisim-time` (2026-11-18)
 
