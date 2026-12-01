@@ -9,6 +9,10 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Removed — dead `deny.toml` ignore for RUSTSEC-2026-0543 (2026-11-30)
+
+- The dated ignore for chrono's "unmaintained" advisory (#354, 2026-11-17) met its own removal condition when #356 removed chrono from the workspace. `cargo deny` reported it as `advisory-not-detected`, so it suppressed nothing. Removed, and the closure in `SECURITY-ADVISORIES.adoc` updated. `cargo deny check advisories bans licenses sources` passes with default features and with `--all-features`.
+
 === Changed — chrono replaced by `time` via `verisim-time` (2026-11-18)
 
 - *RUSTSEC-2026-0543 (chrono unmaintained) closed by removal*: no workspace crate depends on `chrono`. The ten crates that did (verisim-api, -drift, -normalizer, -octad, -planner, -provenance, -semantic, -storage, -temporal, -wal) now use `verisim_time::Timestamp`, a newtype over `time::UtcDateTime` in the new crate `rust-core/verisim-time`. `time` 0.3.47 was already in the tree via `tantivy`.
