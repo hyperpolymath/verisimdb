@@ -12,6 +12,7 @@ workflows:
     '.github/workflows/bridge-gate.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/build-validation.yml':
+        - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
         - 'erlef/setup-beam@v1.24.1'
