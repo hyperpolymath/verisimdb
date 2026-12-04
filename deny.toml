@@ -14,6 +14,11 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # longer a dependency at all (0 burn crates in Cargo.lock) and cargo-deny
 # reported every one as `advisory-not-detected`. They suppressed nothing.
 #
+# Removed 2026-11-30: RUSTSEC-2026-0543 (chrono unmaintained), ignored
+# 2026-11-17 (#354). Its removal condition was met by #356, which migrated the
+# workspace to `time` via `verisim-time`: no workspace crate depends on chrono,
+# and cargo-deny reported the entry as `advisory-not-detected`.
+#
 # WARNING when editing this file: `db-path` below is created empty on first
 # run, and a cargo-deny invocation against an unpopulated advisory database
 # reports "advisories ok" having checked NOTHING. Confirm the database is
@@ -39,18 +44,6 @@ ignore = [
     # REMOVE WHEN: oxigraph publishes a release requiring quick-xml >= 0.41.
     "RUSTSEC-2026-0194",  # quadratic duplicate-attribute check
     "RUSTSEC-2026-0195",  # unbounded namespace-declaration allocation
-
-    # chrono 0.4.45 — informational "unmaintained" advisory (dated 2026-09-14;
-    # chronotope/chrono#1768). No patched version exists, and no
-    # vulnerability is reported: this records loss of maintenance, not a known
-    # defect. chrono is a direct dependency of ten workspace crates
-    # (verisim-api, -drift, -normalizer, -octad, -planner, -provenance,
-    # -semantic, -storage, -temporal, -wal), so migrating to `jiff` or `time`
-    # is a workspace-wide change, out of scope for this entry.
-    # Ignored 2026-11-17 by owner decision. REVIEW BY: 2027-02-17, or sooner if
-    # a vulnerability advisory is filed against chrono.
-    # REMOVE WHEN: the workspace no longer depends on chrono.
-    "RUSTSEC-2026-0543",  # chrono is unmaintained
 ]
 
 [licenses]
