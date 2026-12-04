@@ -42,3 +42,48 @@ jobs:
           otp-version: "27"
       - run: mix deps.get
       - run: mix compile --warnings-as-errors
+
+  validate-nif:
+    # The Rust NIF (rust-core/verisim-nif) can only run inside the BEAM: it is
+    # built here and loaded by ExUnit, which checks that every operation fails
+    # loudly ({:error, :not_implemented}) and never fabricates success.
+    name: NIF loads in the BEAM
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        id: toolchain
+        with:
+          toolchain: stable
+      - uses: erlef/setup-beam@v1.24.1
+        with:
+          elixir-version: "1.17"
+          otp-version: "27"
+      # The NIF pulls in six core crates; without a cache every run rebuilds
+      # them. Keyed on OS, the resolved toolchain and Cargo.lock.
+      - name: Cache Cargo registry and NIF build
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-nif-${{ steps.toolchain.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-nif-${{ steps.toolchain.outputs.cachekey }}-
+      - name: Build the NIF
+        run: |
+          cargo build --locked -p verisim-nif
+          mkdir -p elixir-orchestration/priv/native
+          cp target/debug/libverisim_nif.so elixir-orchestration/priv/native/
+      - name: Run the NIF tests against the built library
+        working-directory: elixir-orchestration
+        env:
+          VERISIM_REQUIRE_NIF: "1"
+        run: |
+          mix deps.get
+          mix test --only nif
