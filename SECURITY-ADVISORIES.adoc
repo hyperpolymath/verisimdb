@@ -98,10 +98,13 @@ the tree) through a new workspace crate, `rust-core/verisim-time`. Its
 `Timestamp` type writes the same bytes chrono did, which matters because
 `verisim-provenance` hashes `to_rfc3339()` output into its chain and the WAL and
 temporal store persist timestamps. `cargo tree -i chrono --workspace` matches
-nothing and `Cargo.lock` has no `chrono` entry. A dated `deny.toml` ignore for
-this advisory (opened 2026-11-17 by owner decision) is therefore unnecessary.
+nothing and `Cargo.lock` has no `chrono` entry. The dated `deny.toml` ignore
+for this advisory (2026-11-17, #354, merged before the migration) met its
+removal condition with #356 and was removed on 2026-11-30, when cargo-deny
+reported it as `advisory-not-detected`.
 
 *Evidence:* chrono-generated golden vectors in
+`rust-core/verisim-time/tests/fixtures/chrono-0.4.45-golden.tsv`, checked by
 `rust-core/verisim-time/tests/chrono_compat.rs`; pre-migration fixtures for the
 WAL (binary and JSON), the temporal store (including a redb file opened by the
 new code) and a provenance chain in each crate's `tests/chrono_era_compat.rs`;
