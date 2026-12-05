@@ -28,7 +28,7 @@ import_date = 2026-02-28T00:00:00Z
 
 [dependencies]
 runtime = ["ca-certificates", "curl", "libstdc++", "ncurses"]
-build = ["rust", "pkgconf", "build-base", "erl27-elixir-1.18", "erlang-27"]
+build = ["rust", "pkgconf", "build-base", "erl28-elixir-1.19", "erlang-28"]
 
 [build]
 system = "cargo"

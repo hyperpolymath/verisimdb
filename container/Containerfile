@@ -42,8 +42,8 @@ RUN if [ -n "$FEATURES" ]; then \
 # Stage 2: Build Elixir
 FROM cgr.dev/chainguard/wolfi-base:latest AS elixir-builder
 
-# Pin to OTP 27: mint 1.7.1 uses pkix_verify_hostname/3 removed in OTP 28
-RUN apk add --no-cache erl27-elixir-1.18 erlang-27 erlang-27-dev git build-base
+# OTP 28 + Elixir 1.19: Wolfi no longer ships erl27-elixir-1.18; mint is 1.11.0 (the OTP 28 incompatibility was in mint 1.7.1)
+RUN apk add --no-cache erl28-elixir-1.19 erlang-28 erlang-28-dev git build-base
 
 WORKDIR /build
 
