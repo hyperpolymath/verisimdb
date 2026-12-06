@@ -80,7 +80,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Cross-repo CI dependency graph (read-only)
-        uses: hyperpolymath/cicd-squabbler/.github/actions/squabble@b62a5ce01efdbf5c86977f35e3507759fcb4c22d
+        uses: hyperpolymath/cicd-squabbler/.github/actions/squabble@a300772154d58a55853bdd4586f3fde765e2ec57
         with:
           args: |
             chains
