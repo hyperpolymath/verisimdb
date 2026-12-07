@@ -51,14 +51,51 @@ defmodule VeriSim.Query.VCLExecutor do
     if explain do
       {:ok, generate_explain_plan(query_ast)}
     else
-      execute_query(query_ast, timeout)
+      # What a proof certificate would be bound to. Both are present only
+      # when the statement came in as text through `execute_string/2` and a
+      # configured gate certified a level for it.
+      cert_ctx = %{
+        statement: Keyword.get(opts, :statement),
+        level: Keyword.get(opts, :certified_level)
+      }
+
+      execute_query(query_ast, timeout, cert_ctx)
     end
   end
 
   @doc """
   Execute a VCL mutation (INSERT / UPDATE / DELETE).
+
+  Every mutation passes the VCL-total gate before it writes. The gate
+  decides on source text, so pass the statement the AST was parsed from as
+  `statement: text`. While `VERISIM_VCLT_GATE` is set:
+
+  - no `:statement` — `{:error, :vclt_gate_statement_missing}`, nothing is
+    written (an AST alone cannot be put to the gate);
+  - the gate rejects — `{:error, {:vclt_gate_rejected, reasons}}`;
+  - the gate cannot render a verdict — `{:error, :vclt_gate_unavailable}`.
+
+  With no gate configured the mutation runs ungated, as before. The caller
+  is trusted to pass the statement that produced `mutation_ast`; this
+  function does not re-parse it to check.
   """
   def execute_mutation(mutation_ast, opts \\ []) do
+    with :ok <- gate_mutation(opts) do
+      dispatch_mutation(mutation_ast, opts)
+    end
+  end
+
+  defp gate_mutation(opts) do
+    case Keyword.get(opts, :statement) do
+      statement when is_binary(statement) ->
+        with {:ok, _level} <- gate_check(statement), do: :ok
+
+      _ ->
+        if VCLTGate.configured?(), do: {:error, :vclt_gate_statement_missing}, else: :ok
+    end
+  end
+
+  defp dispatch_mutation(mutation_ast, opts) do
     timeout = Keyword.get(opts, :timeout, 30_000)
 
     case mutation_ast do
@@ -93,19 +130,22 @@ defmodule VeriSim.Query.VCLExecutor do
   @doc """
   Execute a VCL query string (includes parsing).
 
-  Epistemic statements (INSPECT / VERIFY / SELECT) are checked against the
-  vclt-gate binary before execution when `VERISIM_VCLT_GATE` is set.
-  Mutations (INSERT / UPDATE / DELETE) bypass the gate and use proof
-  verification instead.
+  Every statement, read or write, is checked against the vclt-gate binary
+  before execution when `VERISIM_VCLT_GATE` is set. The statement text and
+  the level the gate certified are carried into execution so that proof
+  certificates can bind them.
   """
   def execute_string(query_string, opts \\ []) do
     start_time = System.monotonic_time()
 
     result =
-      with :ok <- gate_check(query_string) do
+      with {:ok, level} <- gate_check(query_string) do
         case VeriSim.Query.VCLBridge.parse(query_string) do
-          {:ok, ast} -> execute(ast, opts)
-          {:error, reason} -> {:error, {:parse_error, reason}}
+          {:ok, ast} ->
+            execute(ast, Keyword.merge(opts, statement: query_string, certified_level: level))
+
+          {:error, reason} ->
+            {:error, {:parse_error, reason}}
         end
       end
 
@@ -159,7 +199,7 @@ defmodule VeriSim.Query.VCLExecutor do
   # Query Execution
   # ===========================================================================
 
-  defp execute_query(query_ast, timeout) do
+  defp execute_query(query_ast, timeout, cert_ctx) do
     modalities = extract_modalities(query_ast)
     source = extract_source(query_ast)
     where_clause = extract_where(query_ast)
@@ -185,7 +225,8 @@ defmodule VeriSim.Query.VCLExecutor do
         group_by,
         aggregates,
         projections,
-        timeout
+        timeout,
+        cert_ctx
       )
     else
       # Slipstream path: no proofs, no type checking
@@ -248,7 +289,8 @@ defmodule VeriSim.Query.VCLExecutor do
          group_by,
          aggregates,
          projections,
-         timeout
+         timeout,
+         cert_ctx
        ) do
     alias VeriSim.Query.{VCLBridge, VCLTypeChecker}
 
@@ -320,22 +362,17 @@ defmodule VeriSim.Query.VCLExecutor do
                 type_info[:composition_strategy] || type_info["composition_strategy"] ||
                   :conjunction
 
-              # Step 4b: Generate independently verifiable certificates for
-              # each proof obligation using VCLProofCertificate. Each artifact
-              # from the verifier becomes the witness for its corresponding
-              # obligation, yielding a hash-sealed certificate.
-              verifiable_certificates =
-                obligations
-                |> Enum.zip(List.wrap(artifacts))
-                |> Enum.map(fn {obligation, artifact} ->
-                  witness = if is_map(artifact), do: artifact, else: %{raw: artifact}
-
-                  case VCLProofCertificate.generate_certificate(obligation, witness) do
-                    {:ok, cert} -> cert
-                    {:error, _} -> nil
-                  end
-                end)
-                |> Enum.reject(&is_nil/1)
+              # Step 4b: Issue a signed certificate for each proof obligation
+              # using VCLProofCertificate. Each artifact from the verifier
+              # becomes the witness for its obligation. The certificate is
+              # bound to the statement, the schema put to the gate, the
+              # level the gate certified and the entity queried.
+              #
+              # Issuing is all-or-nothing and fail-closed: without a gate
+              # verdict, a single subject entity, a signer and a public key
+              # there are no certificates, and the result says why.
+              {verifiable_certificates, certificate_status} =
+                issue_certificates(obligations, artifacts, source, cert_ctx)
 
               proved_result = %{
                 data: processed_rows,
@@ -346,7 +383,8 @@ defmodule VeriSim.Query.VCLExecutor do
                   verified_at: DateTime.utc_now(),
                   query_hash:
                     :crypto.hash(:sha256, to_string(query_text)) |> Base.encode16(case: :lower),
-                  verifiable_certificates: verifiable_certificates
+                  verifiable_certificates: verifiable_certificates,
+                  certificate_status: certificate_status
                 }
               }
 
@@ -359,6 +397,41 @@ defmodule VeriSim.Query.VCLExecutor do
         error ->
           error
       end
+    end
+  end
+
+  # Issue signed certificates for verified obligations, or none at all.
+  # Returns `{certificates, :issued}` or `{[], {:withheld, reason}}`.
+  defp issue_certificates(obligations, artifacts, source, cert_ctx) do
+    entity_id =
+      case source do
+        {:octad, id} when is_binary(id) -> id
+        _ -> nil
+      end
+
+    # The gate is called with the empty schema (`VCLTGate.certify/1`), so
+    # that is the schema the certified level was established against.
+    binding = %{
+      statement: cert_ctx.statement,
+      schema: %{},
+      level: cert_ctx.level,
+      entity_id: entity_id
+    }
+
+    pairs =
+      obligations
+      |> Enum.zip(List.wrap(artifacts))
+      |> Enum.map(fn {obligation, artifact} ->
+        {obligation, if(is_map(artifact), do: artifact, else: %{raw: artifact})}
+      end)
+
+    case VCLProofCertificate.generate_batch(pairs, binding) do
+      {:ok, certificates} ->
+        {certificates, :issued}
+
+      {:error, reason} ->
+        Logger.warning("VCL-DT: proof certificates withheld: #{inspect(reason)}")
+        {[], {:withheld, reason}}
     end
   end
 
@@ -787,23 +860,18 @@ defmodule VeriSim.Query.VCLExecutor do
   # VCL-Total Gate Check
   # ===========================================================================
 
-  # Returns :ok to allow the with-pipeline to continue, or {:error, reason}
-  # to short-circuit.  Mutations bypass the gate — they use proof verification.
-  @mutation_prefixes ~w(INSERT UPDATE DELETE)
-
+  # Returns {:ok, level} to allow the with-pipeline to continue, or
+  # {:error, reason} to short-circuit. `level` is the level the gate
+  # certified, or nil when no gate is configured or it reported none.
+  #
+  # There is no statement-kind exemption: reads and writes take the same
+  # path, and anything other than an admission stops execution.
   defp gate_check(query_string) do
-    upper = query_string |> String.trim() |> String.upcase()
-    is_mutation = Enum.any?(@mutation_prefixes, &String.starts_with?(upper, &1))
-
-    if is_mutation do
-      :ok
-    else
-      case VCLTGate.check(query_string) do
-        :skip -> :ok
-        :admit -> :ok
-        {:reject, reasons} -> {:error, {:vclt_gate_rejected, reasons}}
-        {:error, :gate_failed} -> {:error, :vclt_gate_unavailable}
-      end
+    case VCLTGate.certify(query_string) do
+      :skip -> {:ok, nil}
+      {:admit, level} -> {:ok, level}
+      {:reject, reasons} -> {:error, {:vclt_gate_rejected, reasons}}
+      {:error, :gate_failed} -> {:error, :vclt_gate_unavailable}
     end
   end
 

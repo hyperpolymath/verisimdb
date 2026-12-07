@@ -5,10 +5,10 @@ defmodule VeriSim.Query.VCLTGate do
   VCL-total gate integration (consumer half).
 
   When the `VERISIM_VCLT_GATE` environment variable is set to the path of
-  the `vclt-gate` binary (from the vcl-ut repo), every VCL epistemic
-  statement (INSPECT / VERIFY / SELECT) is checked for VCL-total
-  admissibility **before** execution.  Inadmissible statements are rejected
-  with reasons; gate errors fail closed.
+  the `vclt-gate` binary (from the vcl-ut repo), every VCL statement that
+  reaches `VCLExecutor` as source text, read or write, is checked for
+  VCL-total admissibility **before** execution.  Inadmissible statements
+  are rejected with reasons; gate errors fail closed.
 
   ## Fail-closed policy
 
@@ -19,11 +19,18 @@ defmodule VeriSim.Query.VCLTGate do
   | {:reject, rs} | Gate exit 1 — caller should return 422   |
   | {:error, ...} | Gate exit 2 / missing / timeout — block  |
 
-  ## Mutations bypass the gate
+  ## Mutations are gated
 
-  INSERT / UPDATE / DELETE mutations go through the proof-verification path
-  (`VCLTypeChecker`/`verify_multi_proof`) instead.  The gate only runs for
-  read/epistemic statements where VCL-total level safety matters.
+  INSERT / UPDATE / DELETE pass through this gate before they write, as the
+  contract requires (§"Invocation point": ahead of any statement that mutates
+  live state).  Proof verification (`verify_multi_proof`) is a separate,
+  later check and does not replace the gate.  The gate decides on source
+  text, so `VCLExecutor.execute_mutation/2` refuses a mutation AST that
+  arrives without its statement while a gate is configured.
+
+  The gate's current grammar does not include the legacy INSERT / UPDATE /
+  DELETE verbs, so with a real `vclt-gate` configured those statements are
+  inadmissible (L0 ParseSafe) and do not write.
 
   ## Binary protocol
 
@@ -58,11 +65,37 @@ defmodule VeriSim.Query.VCLTGate do
   @spec check(String.t(), map()) ::
           :skip | :admit | {:reject, [String.t()]} | {:error, :gate_failed}
   def check(statement, schema \\ %{}) do
+    case certify(statement, schema) do
+      {:admit, _level} -> :admit
+      other -> other
+    end
+  end
+
+  @doc """
+  Like `check/2`, but an admission carries the level the gate certified.
+
+  Returns `{:admit, level}` where `level` is the gate's `certified_level`
+  (an integer `0..10`), or `{:admit, nil}` when the gate exited 0 without
+  reporting one. A `nil` level is an admission with no established level:
+  callers that bind a level into a certificate must treat it as absent.
+  """
+  @spec certify(String.t(), map()) ::
+          :skip
+          | {:admit, 0..10 | nil}
+          | {:reject, [String.t()]}
+          | {:error, :gate_failed}
+  def certify(statement, schema \\ %{}) do
     case gate_path() do
       nil -> :skip
       path -> run_gate(path, statement, schema)
     end
   end
+
+  @doc """
+  Whether a gate is configured (`VERISIM_VCLT_GATE` set and non-empty).
+  """
+  @spec configured?() :: boolean()
+  def configured?, do: gate_path() != nil
 
   # ---------------------------------------------------------------------------
   # Private
@@ -84,15 +117,11 @@ defmodule VeriSim.Query.VCLTGate do
         "schema" => schema
       })
 
-    case write_request(payload) do
-      {:ok, dir, request} ->
-        # The caller owns the request file, not the task: a timed-out task is
-        # brutally killed, so cleanup inside it would never run.
-        try do
-          await_gate(path, request)
-        after
-          File.rm_rf(dir)
-        end
+    case VeriSim.PrivateTempFile.with_file("vclt-gate-", "request.json", payload, fn request ->
+           await_gate(path, request)
+         end) do
+      {:ok, verdict} ->
+        verdict
 
       {:error, reason} ->
         Logger.warning("vclt-gate: cannot write request (#{inspect(reason)}) — failing closed")
@@ -114,49 +143,9 @@ defmodule VeriSim.Query.VCLTGate do
     end
   end
 
-  # The request goes in a file because `System.cmd/3` cannot write a child's
-  # stdin (it has no `:input` option, and an Erlang port cannot half-close
-  # stdin to signal EOF), so the gate's `--input <path>` transport is the one
-  # this side can use (vcl-ut `docs/vclt-gate-contract.adoc` §"Transport").
-  #
-  # The file sits in a fresh directory that `mkdir` creates exclusively and
-  # that is narrowed to 0o700 before the payload exists. Erlang cannot open a
-  # file with a mode, so a file created directly in the shared temp directory
-  # would be readable under the umask until a `chmod`, and a reader that
-  # opened it in that window would keep its descriptor. A directory has no
-  # such window: its mode is checked on every lookup inside it.
-  defp write_request(payload, attempts \\ 3)
-
-  defp write_request(_payload, 0), do: {:error, :no_unique_name}
-
-  defp write_request(payload, attempts) do
-    name = "vclt-gate-" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-    dir = Path.join(System.tmp_dir!(), name)
-    request = Path.join(dir, "request.json")
-
-    case File.mkdir(dir) do
-      :ok ->
-        with :ok <- File.chmod(dir, 0o700),
-             :ok <- File.write(request, payload, [:exclusive]),
-             :ok <- File.chmod(request, 0o600) do
-          {:ok, dir, request}
-        else
-          {:error, reason} ->
-            File.rm_rf(dir)
-            {:error, reason}
-        end
-
-      {:error, :eexist} ->
-        write_request(payload, attempts - 1)
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  rescue
-    # `System.tmp_dir!/0` raises when no temp directory is writable.
-    e -> {:error, Exception.message(e)}
-  end
-
+  # The request goes in a private file (`VeriSim.PrivateTempFile`), the gate's
+  # `--input <path>` transport (vcl-ut `docs/vclt-gate-contract.adoc`
+  # §"Transport").
   defp invoke_gate(path, request) do
     try do
       # No shell: `path` is the executable and `--input` and `request` are
@@ -176,13 +165,13 @@ defmodule VeriSim.Query.VCLTGate do
 
   defp handle_gate_result(output, 0) do
     case Jason.decode(output) do
-      {:ok, %{"certified_level" => level}} ->
+      {:ok, %{"certified_level" => level}} when is_integer(level) and level in 0..10 ->
         Logger.debug("vclt-gate: admitted at level #{level}")
-        :admit
+        {:admit, level}
 
       _ ->
         Logger.debug("vclt-gate: exit 0 (admitted, no level detail)")
-        :admit
+        {:admit, nil}
     end
   end
 
