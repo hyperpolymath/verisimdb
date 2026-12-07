@@ -239,4 +239,50 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// An admitting gate (exit 0) that prints `stdout`.
+    async fn admit_with(name: &str, stdout: &str) -> Verdict {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("verisim-vclt-gate-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gate = dir.join("gate");
+        std::fs::write(
+            &gate,
+            format!("#!/bin/sh\ncat >/dev/null\necho '{stdout}'\nexit 0\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let verdict = certify(gate.to_str().unwrap(), "DELETE x").await;
+        let _ = std::fs::remove_dir_all(&dir);
+        verdict
+    }
+
+    #[tokio::test]
+    async fn the_certified_level_is_reported_only_within_the_ladder() {
+        // The ladder is L0..L10. Both ends are levels; anything past the top
+        // is not a level this code knows, so it admits with no level claimed.
+        assert_eq!(
+            admit_with("l0", r#"{"certified_level":0}"#).await,
+            Verdict::Admit(Some(0))
+        );
+        assert_eq!(
+            admit_with("l10", r#"{"certified_level":10}"#).await,
+            Verdict::Admit(Some(10))
+        );
+        assert_eq!(
+            admit_with("l11", r#"{"certified_level":11}"#).await,
+            Verdict::Admit(None)
+        );
+        assert_eq!(
+            admit_with("l300", r#"{"certified_level":300}"#).await,
+            Verdict::Admit(None)
+        );
+        assert_eq!(
+            admit_with("neg", r#"{"certified_level":-1}"#).await,
+            Verdict::Admit(None)
+        );
+    }
 }
