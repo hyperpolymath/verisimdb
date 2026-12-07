@@ -1020,11 +1020,8 @@ mod gate_tests {
     async fn state_with_gate(gate: Option<String>, name: &str) -> AppState {
         // The handler's TypeLL pre-flight builds an HTTP client, which needs
         // a rustls provider; the server binary installs one in `main`. A
-        // second install returns Err, which is fine. This is the provider
-        // `main` installs; rustls deprecates it, and which provider the
-        // server should use is not this test's decision.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // second install returns Err, which is fine.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         #[allow(unused_mut)]
         let mut config = ApiConfig {
             vector_dimension: 3,

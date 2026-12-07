@@ -57,8 +57,8 @@ impl VclClient {
     /// The URL should include the scheme and port but no trailing slash.
     /// Example: `http://localhost:8080`
     pub fn new(base_url: &str) -> Self {
-        // Install ring as the default crypto provider (pure Rust, no OpenSSL/aws-lc-sys)
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // Install aws-lc-rs as the default crypto provider (post-quantum key exchange)
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let base_url = base_url.trim_end_matches('/').to_string();
         let http = Client::builder()
