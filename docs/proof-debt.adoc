@@ -21,7 +21,7 @@ slippage`").
 [width="100%",cols=">34%,28%,38%",options="header",]
 |===
 |Count |Kind |Status
-|13 |Coq `+Axiom+` |Documented below; whitelisted; non-`+Admitted+`
+|11 |Coq `+Axiom+` |Documented below; whitelisted; non-`+Admitted+`
 
 |0 |`+Admitted+` / `+admit.+` |None — every theorem closes with `+Qed+`
 
@@ -43,24 +43,24 @@ Minimal axiomatisation of the abstract `+score+` order (the Rust source
 is `+f64+`). These are standard total-order / clamp laws, not domain
 assumptions.
 
-* `+formal/Drift.v:46+` — `+le_refl+` — reflexivity of the score order
+* `+formal/Drift.v:52+` — `+le_refl+` — reflexivity of the score order
 (`+x <= x+`).
-* `+formal/Drift.v:47+` — `+clamp_lower+` — `+clamp lo hi x+` is
+* `+formal/Drift.v:53+` — `+clamp_lower+` — `+clamp lo hi x+` is
 `+>= lo+`. Mirrors `+f64::clamp+`.
-* `+formal/Drift.v:48+` — `+clamp_upper+` — `+clamp lo hi x+` is
+* `+formal/Drift.v:54+` — `+clamp_upper+` — `+clamp lo hi x+` is
 `+<= hi+`. Mirrors `+f64::clamp+`.
-* `+formal/Drift.v:157+` — `+le_or_gt+` — totality of the order
+* `+formal/Drift.v:163+` — `+le_or_gt+` — totality of the order
 (`+s <= t+` or `+s > t+`); faithful to the `+f64+` total order modulo
 NaN, which the clamp rules out.
-* `+formal/Drift.v:161+` — `+le_gt_exclusive+` — `+<=+` and `+>+` are
+* `+formal/Drift.v:167+` — `+le_gt_exclusive+` — `+<=+` and `+>+` are
 mutually exclusive.
-* `+formal/Drift.v:167+` — `+detector_iff_threshold+` — the detector
+* `+formal/Drift.v:173+` — `+detector_iff_threshold+` — the detector
 signals iff `+score > threshold+` (the `+if score > threshold+` guard at
 `+verisim-drift/src/lib.rs+`).
 
 ==== `+formal/Provenance.v+` — cryptographic assumption (1 axiom)
 
-* `+formal/Provenance.v:59+` — `+sha256_collision_resistant+` —
+* `+formal/Provenance.v:65+` — `+sha256_collision_resistant+` —
 injectivity of SHA-256 on `+(content, parent_hash)+`. Standard
 cryptographic assumption; *declared but unused* by the current P2/P3/P4
 theorems (reserved for later uniqueness work). `+Print Assumptions+`
@@ -68,7 +68,7 @@ confirms it is not in their trusted base.
 
 ==== `+formal/WAL.v+` — decidable equality (1 axiom)
 
-* `+formal/WAL.v:57+` — `+eq_entity_dec+` — decidable equality on
+* `+formal/WAL.v:63+` — `+eq_entity_dec+` — decidable equality on
 `+entity_id+`. True for `+String+` in the Rust source (`+store.rs+`);
 axiomatised because the carrier is opaque.
 
@@ -77,25 +77,26 @@ axiomatised because the carrier is opaque.
 Encode the remediated N2 spec (see issue #91): the authoritative source
 is never a drifted modality, and winner selection ignores drifted data.
 
-* `+formal/Normalizer.v:73+` — `+winner_excludes_drifted+` — the
+* `+formal/Normalizer.v:79+` — `+winner_excludes_drifted+` — the
 normalize winner is never a drifted modality ("`never copy FROM corrupt
 sources`").
-* `+formal/Normalizer.v:80+` — `+winner_stable_off_drifted+` — winner
+* `+formal/Normalizer.v:86+` — `+winner_stable_off_drifted+` — winner
 selection depends only on non-drifted modalities ("`frozen rank, not
 `+Utc::now()+``").
 
-==== `+formal/Planner.v+` / `+formal/PlannerSemantic.v+` — optimizer contract (3 axioms)
+==== `+formal/PlannerSemantic.v+` — optimizer contract (1 axiom)
 
-Structural contracts on `+Planner::optimize+` (a `+stable_sort_by+`): it
-permutes plan nodes, and per-node filters commute at the set level.
+Structural contract on `+Planner::optimize+` (a `+stable_sort_by+`):
+per-node filters commute at the set level.
 
-* `+formal/Planner.v:63+` — `+optimize_is_permutation+` — the optimizer
-reorders nodes without adding or dropping any (Q1-lite).
-* `+formal/PlannerSemantic.v:94+` — `+optimize_is_permutation+` — same
-contract, restated for the Q1-full semantic-equivalence development.
-* `+formal/PlannerSemantic.v:78+` — `+exec_node_comm+` — per-node
+* `+formal/PlannerSemantic.v:92+` — `+exec_node_comm+` — per-node
 set-restrictions commute (filter intersection is order-independent
 across operator types).
+
+`+optimize_is_permutation+` was listed here twice as an axiom (once in
+`+formal/Planner.v+`, once restated in `+formal/PlannerSemantic.v+`). It
+is now a `+Theorem+` at `+formal/Planner.v:176+`, which
+`+PlannerSemantic.v+` uses, so it is no longer in this ledger.
 
 === Discharge paths (future work)
 
@@ -109,9 +110,8 @@ the carriers are kept opaque to mirror the Rust generics.
 * `+sha256_collision_resistant+` is a genuine cryptographic axiom; it
 can be re-homed to a CryptHOL/Isabelle development per the issue #77
 tool-selection table, but stays an assumption in any first-order model.
-* `+optimize_is_permutation+` / `+exec_node_comm+` are checkable by a
-Rust property test over `+Planner::optimize+`; that test is the intended
-runtime corroboration.
+* `+exec_node_comm+` is checkable by a Rust property test over
+`+Planner::optimize+`; that test is the intended runtime corroboration.
 
 See `+formal/CROSS-REPO-MAP.adoc+` for the echo-types correspondence of
 each theorem these axioms support.

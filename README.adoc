@@ -613,7 +613,7 @@ verisimdb/
 │   ├── clients/               # SDKs: rust, elixir, rescript, julia, zig
 │   ├── shared/                # openapi/, proto/, json-schema/ contracts
 │   └── test-infra/            # Federation adapter test stack
-├── formal/                    # Coq proofs (9 modules) + CROSS-REPO-MAP.adoc
+├── formal/                    # Coq proofs (10 modules) + CROSS-REPO-MAP.adoc
 ├── debugger/                  # In-tree crate: TUI debugger + ABI/FFI visualisation
 ├── ffi/zig/                   # Zig FFI implementation
 ├── benches/                   # Criterion benchmarks

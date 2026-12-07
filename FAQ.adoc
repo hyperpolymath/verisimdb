@@ -264,7 +264,7 @@ back to 60 has dated phases.
 `rust-core/`); *Elixir/OTP* for orchestration, supervision and federation;
 *AffineScript* for the VCL parser and type checker (`src/vcl/`); *Idris2* for the
 ABI definition and the VCL-DT type checker; *Zig* for the FFI implementation;
-*Coq* for the formal proofs (9 modules under `formal/`).
+*Coq* for the formal proofs (10 modules under `formal/`).
 
 → link:ARCHITECTURE.adoc[`ARCHITECTURE.adoc`] for the full component map
 
