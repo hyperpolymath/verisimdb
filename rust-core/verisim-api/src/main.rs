@@ -75,6 +75,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024),
+        vclt_gate: std::env::var("VERISIM_VCLT_GATE")
+            .ok()
+            .filter(|path| !path.is_empty()),
     };
 
     let storage_mode = if cfg!(feature = "persistent") {
