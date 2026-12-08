@@ -95,8 +95,15 @@ defmodule VeriSim.Query.VCLBridge do
   """
   def parse_and_execute_statement(query_string, opts \\ []) do
     case parse_statement(query_string) do
-      {:ok, ast} -> VeriSim.Query.VCLExecutor.execute_statement(ast, opts)
-      {:error, _} = error -> error
+      {:ok, ast} ->
+        # The executor gates mutations on their source text.
+        VeriSim.Query.VCLExecutor.execute_statement(
+          ast,
+          Keyword.put(opts, :statement, query_string)
+        )
+
+      {:error, _} = error ->
+        error
     end
   end
 

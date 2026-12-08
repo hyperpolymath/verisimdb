@@ -68,7 +68,7 @@
     axum + tonic   HTTP and gRPC API surface
     rustls + ring  TLS, pure Rust — no OpenSSL, no aws-lc-sys/cmake
 
-  Build: cargo + mix; just (Justfile) for task running; Podman/selur-compose
+  Build: cargo + mix; just (justfile) for task running; Podman/selur-compose
          for containers; Guix for the development environment (guix.scm).
          Pure Rust — no C++ linker required for a stock build.
   CI/CD: GitHub Actions, SHA-pinned. 21 required checks on main, including

@@ -67,7 +67,7 @@ If you are unsure whether a change is in scope, ask. Sensitive areas:
 
 ### automation-scripts
 - description: All repetitive tasks have just recipes
-- probe: grep -c "^# " Justfile | grep -q "^[6-9][0-9]*$"
+- probe: grep -c "^# " justfile | grep -q "^[6-9][0-9]*$"
 - status: in_progress
 
 ## Wishes

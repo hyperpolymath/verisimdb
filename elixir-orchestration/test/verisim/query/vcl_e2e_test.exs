@@ -29,6 +29,7 @@ defmodule VeriSim.Query.VCLE2ETest do
   use ExUnit.Case, async: false
 
   alias VeriSim.Query.{VCLBridge, VCLTypeChecker, VCLProofCertificate}
+  alias VeriSim.Test.CertKeys
   alias VeriSim.Test.VCLTestHelpers, as: H
 
   setup_all do
@@ -181,16 +182,28 @@ defmodule VeriSim.Query.VCLE2ETest do
 
             # Generate certificate with mock witness data
             witness = build_mock_witness(@pt)
-            {:ok, cert} = VCLProofCertificate.generate_certificate(obligation, witness)
+            certifier = CertKeys.certifier()
+            binding = %{CertKeys.binding() | statement: query}
+
+            {:ok, cert} =
+              VCLProofCertificate.generate_certificate(
+                obligation,
+                witness,
+                binding,
+                certifier.opts
+              )
 
             # Certificate structure
             assert cert.type == @pt
-            assert is_binary(cert.hash)
-            # SHA-256
-            assert byte_size(cert.hash) == 32
+            # Ed25519
+            assert byte_size(cert.signature) == 64
 
-            # Verify round-trip
-            assert :ok == VCLProofCertificate.verify_certificate(cert)
+            # Verify round-trip, bound to this statement
+            assert :ok ==
+                     VCLProofCertificate.verify_certificate(cert,
+                       public_key: certifier.public,
+                       expect: binding
+                     )
 
           {:error, _reason} ->
             # Some proof types may fail if modality requirements not met
@@ -218,9 +231,12 @@ defmodule VeriSim.Query.VCLE2ETest do
           {obl, build_mock_witness(obl[:type])}
         end)
 
-      {:ok, certs} = VCLProofCertificate.generate_batch(witnesses)
+      certifier = CertKeys.certifier()
+      binding = %{CertKeys.binding() | statement: query}
+
+      {:ok, certs} = VCLProofCertificate.generate_batch(witnesses, binding, certifier.opts)
       assert length(certs) >= 2
-      assert :ok == VCLProofCertificate.verify_batch(certs)
+      assert :ok == VCLProofCertificate.verify_batch(certs, public_key: certifier.public)
     end
 
     test "tampered certificate fails verification" do
@@ -239,12 +255,24 @@ defmodule VeriSim.Query.VCLE2ETest do
         "modality_count" => 8
       }
 
-      {:ok, cert} = VCLProofCertificate.generate_certificate(obligation, witness)
-      assert :ok == VCLProofCertificate.verify_certificate(cert)
+      certifier = CertKeys.certifier()
+      verify = [public_key: certifier.public]
+
+      {:ok, cert} =
+        VCLProofCertificate.generate_certificate(
+          obligation,
+          witness,
+          CertKeys.binding(),
+          certifier.opts
+        )
+
+      assert :ok == VCLProofCertificate.verify_certificate(cert, verify)
 
       # Tamper with the witness
       tampered = %{cert | witness: Map.put(cert.witness, "modality_count", 999)}
-      assert {:error, :invalid_hash} == VCLProofCertificate.verify_certificate(tampered)
+
+      assert {:error, :invalid_signature} ==
+               VCLProofCertificate.verify_certificate(tampered, verify)
     end
   end
 

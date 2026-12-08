@@ -266,7 +266,7 @@ treat VCL-SPEC as authoritative on what the language does.
 
 == Formal verification
 
-Nine Coq modules under `formal/`, compiled and assumption-gated by
+Ten Coq modules under `formal/`, compiled and assumption-gated by
 `.github/workflows/coq-build.yml`. The gate is *rigorous and honest*: each module
 carries a per-module assumptions whitelist, so an axiom appearing where it should
 not fails the build rather than passing quietly.

@@ -16,10 +16,11 @@
 # Stage 1: Build Rust
 FROM cgr.dev/chainguard/wolfi-base:latest AS rust-builder
 
-# openssl-dev removed: TLS now pure Rust (rustls + ring)
+# No openssl-dev: TLS is rustls with the aws-lc-rs provider. aws-lc-sys is
+# built from source, which needs cmake (and the C toolchain in build-base).
 # clang-19 removed: Oxigraph is now optional (oxigraph-backend feature flag, off by default)
 # protoc removed: protobuf code pre-generated at verisim-api/src/proto/verisim.rs
-RUN apk add --no-cache rust pkgconf build-base
+RUN apk add --no-cache rust pkgconf build-base cmake
 
 # Build arg: set to "persistent" for redb + file-backed Tantivy + WAL
 ARG FEATURES=""
@@ -73,7 +74,7 @@ LABEL org.opencontainers.image.title="VeriSimDB" \
       dev.cerrotorre.gatekeeper="container/.gatekeeper.yaml" \
       dev.stapeln.compose="container/compose.toml"
 
-# libssl3 removed: TLS now pure Rust (rustls + ring)
+# No libssl3: TLS is rustls with aws-lc-rs, statically linked.
 RUN apk add --no-cache ca-certificates curl libstdc++ ncurses
 
 # Create non-root user

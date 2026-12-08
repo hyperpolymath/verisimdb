@@ -9,10 +9,10 @@ use verisim_api::ApiConfig;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Install ring as the default crypto provider (pure Rust, no OpenSSL/aws-lc-sys)
-    rustls::crypto::ring::default_provider()
+    // Install aws-lc-rs as the default crypto provider (post-quantum key exchange)
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
-        .expect("failed to install ring crypto provider");
+        .expect("failed to install aws-lc-rs crypto provider");
 
     // Initialize tracing with structured JSON output
     let json_logging = std::env::var("VERISIM_LOG_FORMAT")
@@ -75,6 +75,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(1024),
+        vclt_gate: std::env::var("VERISIM_VCLT_GATE")
+            .ok()
+            .filter(|path| !path.is_empty()),
     };
 
     let storage_mode = if cfg!(feature = "persistent") {

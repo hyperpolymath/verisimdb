@@ -52,19 +52,48 @@ test-integration:
 # Run all tests (Rust + Elixir)
 test-all: test test-elixir
 
+# Each step below is a command CI runs (rust-ci.yml, elixir-ci.yml), and a
+# failing step fails the recipe.
+# Run every quality gate: format check, lint, Rust tests, Elixir tests
+quality: fmt-check lint test test-elixir
+    @echo "All quality checks passed."
+
 # ── Lint & Format ──────────────────────────────────────────────
 
 # Format all Rust code
 fmt:
     cargo fmt
 
-# Run clippy lints
+# Check formatting without changing files (Rust + Elixir)
+fmt-check:
+    cargo fmt --all -- --check
+    cd elixir-orchestration && mix format --check-formatted
+
+# Run lints: workspace clippy and an Elixir compile, warnings as errors
 lint:
-    cargo clippy -- -D warnings
+    OPENSSL_NO_VENDOR=1 cargo clippy --workspace --all-targets --no-deps -- -D warnings
+    cd elixir-orchestration && mix compile --warnings-as-errors
 
 # Format Elixir code
 fmt-elixir:
     cd elixir-orchestration && mix format
+
+# Audit the CI itself, with the same pins as .github/workflows/ci-meta.yml
+# (zizmor + actionlint + lock-sync + test-evidence + format converted lists)
+ci-meta:
+    @echo "→ lock-sync (3 clauses)"
+    bash scripts/check-lock-sync.sh
+    @echo "→ test-evidence (proven-tests registry)"
+    bash scripts/ci/test-evidence.sh
+    @echo "→ zizmor"
+    zizmor --config .zizmor.yml .github/workflows/
+    @echo "→ actionlint"
+    actionlint -color
+    @echo "→ KYAML (converted list blocking)"
+    bash scripts/ci/check-kyaml.sh
+    @echo "→ I-JSON/JCS (converted list blocking)"
+    bash scripts/ci/check-ijson-jcs.sh --enforce $(grep -v '^[[:space:]]*\(#\|$\)' scripts/ci/ijson-converted.txt)
+    @echo "CI meta-audit complete!"
 
 # ── Run ────────────────────────────────────────────────────────
 

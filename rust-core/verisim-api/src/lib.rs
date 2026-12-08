@@ -17,6 +17,7 @@ pub mod rbac;
 pub mod regenerator;
 pub mod transaction;
 pub mod vcl;
+pub mod vclt_gate;
 
 use axum::{
     extract::{Path, Query, State},
@@ -133,6 +134,15 @@ pub enum ApiError {
 
     #[error("Not implemented: {0}")]
     NotImplemented(String),
+
+    /// The VCL-total gate rendered a verdict and it was "inadmissible".
+    #[error("Rejected by the VCL-total gate: {}", .0.join("; "))]
+    GateRejected(Vec<String>),
+
+    /// A VCL-total gate is configured but could not render a verdict
+    /// (missing binary, gate fault, timeout). The statement did not run.
+    #[error("VCL-total gate unavailable")]
+    GateUnavailable,
 }
 
 impl IntoResponse for ApiError {
@@ -141,6 +151,8 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             ApiError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg.clone()),
+            ApiError::GateRejected(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
+            ApiError::GateUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             ApiError::Internal(msg) => {
                 error!(error = %msg, "Internal server error");
                 (
@@ -197,6 +209,11 @@ pub struct ApiConfig {
     pub request_timeout_secs: u64,
     /// Maximum concurrent connections (default: 1024)
     pub max_connections: usize,
+    /// Path to the `vclt-gate` binary (vcl-ut). When set, every mutating
+    /// statement on `/vcl/execute` must be admitted by the gate before it
+    /// writes, and a gate that cannot render a verdict blocks the write.
+    /// `None` disables gating. The server reads it from `VERISIM_VCLT_GATE`.
+    pub vclt_gate: Option<String>,
 }
 
 impl Default for ApiConfig {
@@ -212,6 +229,7 @@ impl Default for ApiConfig {
             max_body_size: 10 * 1024 * 1024, // 10MB
             request_timeout_secs: 30,
             max_connections: 1024,
+            vclt_gate: None,
         }
     }
 }

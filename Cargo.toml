@@ -84,8 +84,10 @@ anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-# TLS (pure Rust via ring — no OpenSSL, no aws-lc-sys/cmake)
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# TLS via aws-lc-rs: the rustls provider with post-quantum key exchange
+# (X25519MLKEM768, preferred). rustls 0.23.48 deprecated the ring provider
+# because it has none. Builds aws-lc-sys, which needs a C compiler and cmake.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 
 # Testing

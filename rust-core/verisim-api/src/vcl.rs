@@ -89,11 +89,19 @@ pub async fn vcl_execute_handler(
         ));
     }
 
+    // Gate: a statement that writes must be admitted by the VCL-total gate
+    // first, when one is configured. There is no fallback: a rejection or a
+    // gate that cannot decide stops here, before anything is written.
+    let verb = tokens[0].to_uppercase();
+    if is_mutating_verb(&verb) {
+        gate_mutation(&state, query).await?;
+    }
+
     // Pre-flight: validate with TypeLL VCL-UT checker if available.
     // This is non-blocking — if TypeLL is unreachable, we proceed without it.
     let typell_report = validate_with_typell(query).await;
 
-    let mut result = match tokens[0].to_uppercase().as_str() {
+    let mut result = match verb.as_str() {
         "SELECT" => execute_select(&state, &tokens, query).await,
         "SEARCH" => execute_search(&state, &tokens).await,
         "INSERT" => execute_insert(&state, query).await,
@@ -124,6 +132,32 @@ pub async fn vcl_execute_handler(
     );
 
     Ok(Json(result))
+}
+
+/// Whether a statement's leading verb writes to the store.
+///
+/// `UPDATE` has no executor in this dialect and is refused later as unknown;
+/// it is listed so that it is gated before that, and stays gated if an
+/// executor is ever added.
+fn is_mutating_verb(verb: &str) -> bool {
+    matches!(verb, "INSERT" | "UPDATE" | "DELETE")
+}
+
+/// Put a mutating statement to the VCL-total gate, if one is configured.
+///
+/// `Ok(())` means the write may proceed: either no gate is configured (the
+/// gate is opt-in) or the gate admitted the statement. Everything else is
+/// an error and nothing is written.
+async fn gate_mutation(state: &AppState, statement: &str) -> Result<(), ApiError> {
+    let Some(gate_path) = state.config.vclt_gate.as_deref() else {
+        return Ok(());
+    };
+
+    match crate::vclt_gate::certify(gate_path, statement).await {
+        crate::vclt_gate::Verdict::Admit(_) => Ok(()),
+        crate::vclt_gate::Verdict::Reject(reasons) => Err(ApiError::GateRejected(reasons)),
+        crate::vclt_gate::Verdict::Unavailable => Err(ApiError::GateUnavailable),
+    }
 }
 
 /// Tokenize a VCL query into whitespace-separated tokens, respecting
@@ -919,6 +953,226 @@ async fn execute_explain(
         query_path: None,
         proof_obligations: None,
     })
+}
+
+#[cfg(test)]
+mod gate_tests {
+    //! Mutations on `/vcl/execute` must pass the VCL-total gate before they
+    //! write. Each test builds its own state with its own gate path, so no
+    //! process-global environment is involved and the tests can run in
+    //! parallel.
+
+    use super::*;
+    use crate::{ApiConfig, AppState};
+    use axum::extract::State;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use verisim_octad::OctadStore;
+
+    /// A fresh directory for one test's stub gate.
+    fn scratch_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "verisim-vcl-gate-test-{}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            name
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A gate that appends the request it was given to `<dir>/saw` and exits
+    /// with `exit_code` (0 admit, 1 reject, 2 gate fault).
+    fn stub_gate(dir: &Path, exit_code: i32) -> String {
+        let gate = dir.join("gate");
+        let saw = dir.join("saw");
+        let script = format!(
+            "#!/bin/sh\ncat >> '{}'\necho >> '{}'\n\
+             echo '{{\"certified_level\":{},\"levels\":[{{\"level\":4,\"name\":\"InjectionProof\",\"status\":\"{}\",\"reason\":\"WHERE clause contains a raw string literal\"}}]}}'\n\
+             exit {}\n",
+            saw.display(),
+            saw.display(),
+            if exit_code == 0 { 4 } else { -1 },
+            if exit_code == 0 { "pass" } else { "fail" },
+            exit_code
+        );
+        std::fs::write(&gate, script).unwrap();
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        gate.to_string_lossy().into_owned()
+    }
+
+    /// The statements the stub gate was asked about.
+    fn statements_seen(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("saw"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let request: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(request["schema_version"], 1);
+                request["statement"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    async fn state_with_gate(gate: Option<String>, name: &str) -> AppState {
+        // The handler's TypeLL pre-flight builds an HTTP client, which needs
+        // a rustls provider; the server binary installs one in `main`. A
+        // second install returns Err, which is fine.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        #[allow(unused_mut)]
+        let mut config = ApiConfig {
+            vector_dimension: 3,
+            vclt_gate: gate,
+            ..Default::default()
+        };
+        #[cfg(feature = "persistent")]
+        {
+            config.persistence_dir = Some(
+                scratch_dir(&format!("{name}-store"))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        let _ = name;
+        AppState::new_async(config).await.unwrap()
+    }
+
+    async fn run(state: &AppState, query: &str) -> Result<VclExecuteResponse, ApiError> {
+        vcl_execute_handler(
+            State(state.clone()),
+            Json(VclExecuteRequest {
+                query: query.to_string(),
+            }),
+        )
+        .await
+        .map(|Json(response)| response)
+    }
+
+    async fn octad_count(state: &AppState) -> usize {
+        state.octad_store.list(1000, 0).await.unwrap().len()
+    }
+
+    const INSERT: &str = "INSERT INTO octads (title, body) VALUES ('owned', 'owned')";
+
+    #[tokio::test]
+    async fn rejecting_gate_blocks_insert() {
+        let dir = scratch_dir("reject-insert");
+        let state = state_with_gate(Some(stub_gate(&dir, 1)), "reject-insert").await;
+
+        let result = run(&state, INSERT).await;
+
+        assert_eq!(
+            statements_seen(&dir),
+            vec![INSERT.to_string()],
+            "the gate was not asked about the mutation"
+        );
+        match result {
+            Err(ApiError::GateRejected(reasons)) => {
+                assert!(reasons.iter().any(|r| r.contains("InjectionProof")))
+            }
+            other => panic!("expected the gate to reject the INSERT, got {other:?}"),
+        }
+        assert_eq!(octad_count(&state).await, 0, "a rejected INSERT wrote");
+    }
+
+    #[tokio::test]
+    async fn rejecting_gate_blocks_delete() {
+        // Create the victim with the gate off, then turn a rejecting gate on.
+        let dir = scratch_dir("reject-delete");
+        let mut state = state_with_gate(None, "reject-delete").await;
+        let created = run(&state, INSERT).await.unwrap();
+        let id = created.data[0]["id"].as_str().unwrap().to_string();
+        state.config.vclt_gate = Some(stub_gate(&dir, 1));
+
+        let delete = format!("DELETE FROM octads WHERE id = '{id}'");
+        let result = run(&state, &delete).await;
+
+        assert_eq!(statements_seen(&dir), vec![delete]);
+        assert!(matches!(result, Err(ApiError::GateRejected(_))));
+        assert_eq!(octad_count(&state).await, 1, "a rejected DELETE wrote");
+    }
+
+    #[tokio::test]
+    async fn gate_fault_blocks_the_write() {
+        let dir = scratch_dir("fault");
+        let state = state_with_gate(Some(stub_gate(&dir, 2)), "fault").await;
+
+        let result = run(&state, INSERT).await;
+
+        assert!(matches!(result, Err(ApiError::GateUnavailable)));
+        assert_eq!(octad_count(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn missing_gate_binary_blocks_the_write() {
+        let state = state_with_gate(Some("/nonexistent/vclt-gate".to_string()), "missing").await;
+
+        let result = run(&state, INSERT).await;
+
+        assert!(matches!(result, Err(ApiError::GateUnavailable)));
+        assert_eq!(octad_count(&state).await, 0);
+    }
+
+    #[tokio::test]
+    async fn admitting_gate_is_asked_once_then_the_write_happens() {
+        let dir = scratch_dir("admit");
+        let state = state_with_gate(Some(stub_gate(&dir, 0)), "admit").await;
+
+        let result = run(&state, INSERT).await.unwrap();
+
+        assert!(result.success);
+        assert_eq!(statements_seen(&dir), vec![INSERT.to_string()]);
+        assert_eq!(octad_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_gate_writes_run_as_before() {
+        let state = state_with_gate(None, "no-gate").await;
+
+        assert!(run(&state, INSERT).await.unwrap().success);
+        assert_eq!(octad_count(&state).await, 1);
+    }
+
+    #[tokio::test]
+    async fn reads_are_not_put_to_the_gate() {
+        // The Rust dialect's reads (`SELECT * FROM octads`) are not in the
+        // gate's grammar; the contract lets a consumer leave reads ungated.
+        let dir = scratch_dir("reads");
+        let state = state_with_gate(Some(stub_gate(&dir, 1)), "reads").await;
+
+        assert!(run(&state, "COUNT octads").await.is_ok());
+        assert!(statements_seen(&dir).is_empty());
+    }
+
+    /// Runs only when VERISIM_TEST_REAL_VCLT_GATE names a built `vclt-gate`.
+    #[tokio::test]
+    async fn real_gate_refuses_legacy_mutations() {
+        let Some(gate) = std::env::var("VERISIM_TEST_REAL_VCLT_GATE")
+            .ok()
+            .filter(|path| !path.is_empty())
+        else {
+            eprintln!(
+                "SKIPPED real_gate_refuses_legacy_mutations: VERISIM_TEST_REAL_VCLT_GATE unset"
+            );
+            return;
+        };
+        assert!(Path::new(&gate).exists(), "{gate} does not exist");
+        let state = state_with_gate(Some(gate), "real").await;
+
+        match run(&state, INSERT).await {
+            Err(ApiError::GateRejected(reasons)) => {
+                assert!(
+                    reasons.iter().any(|r| r.contains("ParseSafe")),
+                    "{reasons:?}"
+                )
+            }
+            other => panic!("expected the real gate to reject, got {other:?}"),
+        }
+        assert_eq!(octad_count(&state).await, 0);
+    }
 }
 
 #[cfg(test)]

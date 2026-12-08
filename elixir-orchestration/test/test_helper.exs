@@ -18,4 +18,15 @@ if nif_required? and not File.exists?(nif_path) do
 end
 
 exclude = if File.exists?(nif_path), do: [:integration], else: [:integration, :nif]
+
+# Tests tagged :real_vclt_gate drive the real `vclt-gate` binary from vcl-ut.
+# They run only when VERISIM_TEST_REAL_VCLT_GATE names that binary; a path
+# that does not exist fails the run instead of silently skipping it.
+real_gate = System.get_env("VERISIM_TEST_REAL_VCLT_GATE")
+
+if real_gate not in [nil, ""] and not File.exists?(real_gate) do
+  raise "VERISIM_TEST_REAL_VCLT_GATE=#{real_gate} does not exist"
+end
+
+exclude = if real_gate in [nil, ""], do: [:real_vclt_gate | exclude], else: exclude
 ExUnit.start(exclude: exclude)

@@ -48,7 +48,6 @@ Arguments for the justfile recipe this appears in.
 Appears in:
 
 * `+.machine_readable/contractiles/Justfile+`
-* `+Justfile+`
 
 ==== `+{{CONDUCT_TEAM}}+`
 
