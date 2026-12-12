@@ -7,14 +7,14 @@ workflows:
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         - 'erlef/setup-beam@v1.24.1'
     '.github/workflows/bridge-gate.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/build-validation.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         - 'erlef/setup-beam@v1.24.1'
     '.github/workflows/cflite_batch.yml':
         - 'google/clusterfuzzlite@v1'
@@ -22,18 +22,18 @@ workflows:
         - 'google/clusterfuzzlite@v1'
     '.github/workflows/ci-meta.yml':
         - 'actions/checkout@v7.0.1'
-        - 'hyperpolymath/cicd-squabbler@b62a5ce01efdbf5c86977f35e3507759fcb4c22d'
+        - 'hyperpolymath/cicd-squabbler@1c40cae576262591e0bd286b152591160d048d2f'
     '.github/workflows/codeql.yml':
         - 'actions/checkout@v7.0.1'
-        - 'github/codeql-action@33d7b85da1a04171e211befe2c739303b9a4c066'
+        - 'github/codeql-action@819595899d1cfe1cc8699600736abce75d59edb3'
     '.github/workflows/coq-build.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/deep-recon.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
-        - 'github/codeql-action@33d7b85da1a04171e211befe2c739303b9a4c066'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
+        - 'github/codeql-action@819595899d1cfe1cc8699600736abce75d59edb3'
     '.github/workflows/doc-consonance.yml':
         - 'actions/checkout@v7.0.1'
     '.github/workflows/dogfood-gate.yml':
@@ -44,11 +44,11 @@ workflows:
         - 'erlef/setup-beam@v1.24.1'
     '.github/workflows/fuzz.yml':
         - 'actions/checkout@v7.0.1'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
     '.github/workflows/ghcr-publish.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v7.0.1'
-        - 'step-security/harden-runner@v2.23.0'
+        - 'step-security/harden-runner@v2.24.0'
     '.github/workflows/governance.yml':
         - 'metadatastician/standards@8e48b1caade08a552646adeab66558ac43b4360d'
     '.github/workflows/hypatia-scan.yml':
@@ -67,8 +67,8 @@ workflows:
     '.github/workflows/nightly.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
-        - 'taiki-e/install-action@v2.90.6'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
+        - 'taiki-e/install-action@v2.90.18'
     '.github/workflows/pages.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/deploy-pages@v5.0.1'
@@ -82,9 +82,9 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'actions/upload-artifact@v7.0.2'
-        - 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8'
+        - 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31'
         - 'rustsec/audit-check@v2.0.0'
-        - 'taiki-e/install-action@v2.90.6'
+        - 'taiki-e/install-action@v2.90.18'
     '.github/workflows/scorecard.yml':
         - 'metadatastician/standards@8e48b1caade08a552646adeab66558ac43b4360d'
     '.github/workflows/secret-scanner.yml':
@@ -162,6 +162,11 @@ dependencies:
         commit: 'sha1-683b588c487a69d01f6c6ddf40f036ff682cc2c8'
         owner_id: 1940490
         repo_id: 260749683
+    'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31':
+        ref: 'v1'
+        commit: 'sha1-d915a31d3cb64096b97269d1c7dd6373c82e7d31'
+        owner_id: 1940490
+        repo_id: 260749683
     'editorconfig-checker/action-editorconfig-checker@51f63319f592f97930c73d9c46184d20bd206393':
         ref: 'v3.0.0'
         commit: 'sha1-51f63319f592f97930c73d9c46184d20bd206393'
@@ -177,9 +182,9 @@ dependencies:
         commit: 'sha1-54075bcc5e249e4758d363f27d099f55d843f124'
         owner_id: 47606891
         repo_id: 331103973
-    'github/codeql-action@33d7b85da1a04171e211befe2c739303b9a4c066':
-        ref: 'v4.39.3'
-        commit: 'sha1-33d7b85da1a04171e211befe2c739303b9a4c066'
+    'github/codeql-action@819595899d1cfe1cc8699600736abce75d59edb3':
+        ref: 'v4.39.6'
+        commit: 'sha1-819595899d1cfe1cc8699600736abce75d59edb3'
         owner_id: 9919
         repo_id: 259445878
     'github/codeql-action@b96794f015dfd88f77b49b1c93e0fa7110f94c63':
@@ -192,9 +197,9 @@ dependencies:
         commit: 'sha1-884713a6c30a92e5e8544c39945cd7cb630abcd1'
         owner_id: 1342004
         repo_id: 400046858
-    'hyperpolymath/cicd-squabbler@b62a5ce01efdbf5c86977f35e3507759fcb4c22d':
+    'hyperpolymath/cicd-squabbler@1c40cae576262591e0bd286b152591160d048d2f':
         ref: 'main'
-        commit: 'sha1-b62a5ce01efdbf5c86977f35e3507759fcb4c22d'
+        commit: 'sha1-1c40cae576262591e0bd286b152591160d048d2f'
         owner_id: 6759885
         repo_id: 1284026967
     'metadatastician/standards@8e48b1caade08a552646adeab66558ac43b4360d':
@@ -234,14 +239,14 @@ dependencies:
         commit: 'sha1-69366f33c96575abad1ee0dba8212993eecbe998'
         owner_id: 25397242
         repo_id: 523199201
-    'step-security/harden-runner@v2.23.0':
-        ref: 'v2.23.0'
-        commit: 'sha1-aebdcf6156ab6691adf63218240e476564a1ed4c'
+    'step-security/harden-runner@v2.24.0':
+        ref: 'v2.24.0'
+        commit: 'sha1-a0aec960f8e7f7f2a0335a089fb53d28a4bedeab'
         owner_id: 88700172
         repo_id: 422287306
-    'taiki-e/install-action@v2.90.6':
-        ref: 'v2.90.6'
-        commit: 'sha1-75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f'
+    'taiki-e/install-action@v2.90.18':
+        ref: 'v2.90.18'
+        commit: 'sha1-ddbdb3c12fbe943b2930a6348dda5ca57d70454f'
         owner_id: 43724913
         repo_id: 442947557
     'webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555':
