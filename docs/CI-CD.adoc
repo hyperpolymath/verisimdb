@@ -171,14 +171,14 @@ Three tiers, closed vocabulary, enforced by
 `scripts/ci/test-evidence.sh` against `verification/test-registry.json`
 (itself I-JSON/JCS canonical and blocking):
 
-* *actually-proven* — Coq development in `formal/` (9 files), compiled
+* *actually-proven* — Coq development in `formal/` (10 files), compiled
   with an assumptions guard by coq-build.yml. The registry requires a
   named proof artefact for this tier.
 * *provisionally-proven* — property suites (proptest, stream_data),
   snapshot contract (insta), fuzz harnesses, shell gates with positive
   controls, and the Idris2 model suites (`verification/proven-tests/`,
   run by proven-tests.yml against the framework at its pin).
-* *unproven* — ordinary unit/integration tests and benchmarks (61
+* *unproven* — ordinary unit/integration tests and benchmarks (68
   files). Counts are *derived* by the gate from the tree; the numbers
   in TESTING.adoc must match the gate's summary or TESTING.adoc is the
   bug. Inline Rust `#[cfg(test)]` modules are counted by cargo, not by
