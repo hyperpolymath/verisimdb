@@ -61,7 +61,7 @@ verisimdb/
 ├── playground/               # VCL Playground PWA (AffineScript)
 ├── container/                # Containerfile for Podman builds
 ├── docs/                     # Architecture and design documents
-├── formal/                   # Coq proofs (9 modules)
+├── formal/                   # Coq proofs (10 modules)
 ├── debugger/                 # In-tree TUI debugger + ABI/FFI visualisation
 ├── .machine_readable/        # A2ML specs (6a2/, anchors/, contractiles/, …)
 └── .github/workflows/        # CI/CD pipelines
@@ -187,7 +187,7 @@ cargo fmt --check
 |*AffineScript* |VCL parser and type checker (`src/vcl/`), federation registry
 (`src/registry/`), playground PWA
 |*Idris2* |VCL-DT type checker / proof bridge; ABI definitions (`src/abi/`)
-|*Coq* |Formal proofs (`formal/`, 9 modules)
+|*Coq* |Formal proofs (`formal/`, 10 modules)
 |*Zig* |FFI implementation (`ffi/zig/`), SNIFs guest code
 |*VCL* |VeriSim Consonance Language (the query interface itself)
 |===
