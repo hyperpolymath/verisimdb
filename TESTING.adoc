@@ -12,7 +12,7 @@ Every test/bench/fuzz/proof *file* is registered in
 of hyperpolymath/proven-tests-and-benches:
 
 * *actually-proven* — requires a named proof artefact (the Coq
-  development in `formal/`, 9 files, gated by coq-build.yml);
+  development in `formal/`, 10 files, gated by coq-build.yml);
 * *provisionally-proven* — property, snapshot, fuzz, positive-control
   gate scripts, and the Idris2 model suites in
   `verification/proven-tests/` (run by proven-tests.yml);
@@ -22,7 +22,7 @@ of hyperpolymath/proven-tests-and-benches:
 a file exists unregistered, a registered file is missing, a tier is
 outside the vocabulary, or an actually-proven suite names no proof.
 The counts in this document are the gate's output, not an aspiration:
-99 files (10 / 25 / 64 across the tiers). Inline Rust `#[cfg(test)]`
+103 files (10 / 25 / 68 across the tiers). Inline Rust `#[cfg(test)]`
 modules run under cargo test and are not file-registered.
 
 Any new test file MUST be registered in the same PR, at an honest
