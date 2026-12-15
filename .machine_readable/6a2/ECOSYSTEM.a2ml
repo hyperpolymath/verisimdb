@@ -15,7 +15,7 @@
       ("Octad: one entity, eight synchronised representations"
        "Continuous cross-modal drift detection with severity scoring"
        "Self-normalisation via authoritative-modality selection"
-       "Formally verified consistency obligations (8 Coq modules)"
+       "Formally verified consistency obligations (10 Coq modules)"
        "VCL — formally verified query language with PROOF clauses"
        "Operates as standalone DB OR federation coordinator over 7 external backends")))
 
