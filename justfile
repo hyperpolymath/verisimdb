@@ -36,6 +36,12 @@ check-octad-schema:
     bash scripts/check-octad-schema.sh
     cargo test --locked -p verisim-api --test octad_schema_fixtures
 
+# Load verisimdb-data/scans into a running server, keyed by chora id
+# (DATA = a verisimdb-data checkout, REGISTRY = a chora-registry checkout)
+load-scans DATA REGISTRY DEEDS="build/chora-deeds" SERVER="http://127.0.0.1:8080/api/v1":
+    bash scripts/scan-load/fetch-chora-deeds.sh {{DATA}}/scans {{REGISTRY}}/worker/data/repos.json {{DEEDS}}
+    cargo run --locked -p verisim-api --bin verisim-load-scans -- --scans {{DATA}}/scans --registry {{REGISTRY}}/worker/data --deeds {{DEEDS}} --server {{SERVER}} --source-prefix "verisimdb-data@$(git -C {{DATA}} rev-parse --short HEAD)/scans" --report build/scan-load-report.jsonl
+
 # Build Zig FFI bridge
 build-ffi:
     cd ffi/zig && zig build

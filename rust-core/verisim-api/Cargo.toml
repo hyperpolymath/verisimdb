@@ -8,6 +8,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 publish = false  # workspace-internal; path deps cannot be published to crates.io
+# `cargo run -p verisim-api` runs the server; the scan loader is
+# `--bin verisim-load-scans`.
+default-run = "verisim-api"
 
 [dependencies]
 verisim-octad = { path = "../verisim-octad" }

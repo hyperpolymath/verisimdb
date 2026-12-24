@@ -165,6 +165,66 @@ string properties, which VeriSim cannot query field by field. Fixture
 `write/accept-echidna-mapped.json` is a complete mapped payload. The ECHIDNA-side
 change, and its test against these fixtures, belongs in hyperpolymath/echidna.
 
+== Loading the repository scans
+
+`verisim-load-scans` (in `verisim-api`) writes one octad per repository from
+panic-attack's scan results (`verisimdb-data/scans/<repo>.json`). It sends each one
+to a running server through `POST /api/v1/octads`, and when the key is taken, through
+`PUT`.
+
+[source,sh]
+----
+scripts/scan-load/fetch-chora-deeds.sh SCANS REGISTRY/repos.json DEEDS
+cargo run --locked -p verisim-api --bin verisim-load-scans -- \
+  --scans SCANS --registry REGISTRY --deeds DEEDS \
+  --server http://127.0.0.1:8080/api/v1 --report load-report.jsonl
+----
+
+`REGISTRY` is chora-registry's `worker/data` directory. The loader resolves each
+repository name as follows:
+
+. a row in `repos.json`, the registry, which is authoritative;
+. a former name in `archive.json`, which yields the archive entry's id, still with
+  source `chora-registry`;
+. only when the registry has no row, the repository's own `<repo>_chora.deed`. Only a
+  `#uuid"…"` literal counts, and a `#u8` or `#u5` literal stays unmapped, with that
+  reason. The fetch script reads deeds unauthenticated from
+  raw.githubusercontent.com, so a private repository's deed counts as absent;
+. otherwise `"unmapped"`, with the reason in the report.
+
+The octad key is `repo-health-<uuid>`, or for an unmapped repository
+`repo-health-unmapped-<name>`. In the unmapped key the name is escaped: letters,
+digits and `-` stay as they are, and every other byte becomes `_` followed by two hex
+digits. A second load therefore updates the same octads and adds none.
+
+When two scan files resolve to one id (one repository scanned under two names), the
+loader loads one of them. It prefers the file named as the registry row, then a former
+name, then a deed. It reports the other file as `skipped`.
+
+Each octad has the following content:
+
+* types `["verisim:RepoHealthScan"]`;
+* title, the repository name;
+* body, one line per weak point (`category severity location`);
+* metadata `scan.weak_points`, `scan.critical`, `scan.high`, `scan.medium` and
+  `scan.low` (plus `scan.other` when present), `scan.language` and
+  `scan.schema_version`. A null `weak_points` is recorded as `absent in the scan
+  file` and is not counted as zero;
+* one `imported` provenance event, naming the file.
+
+The run on 2026-12-24 used verisimdb-data `730f93f` (585 scan files) and
+chora-registry `2146413` (332 rows). Its results:
+
+* mapped, 298: 296 from the registry and 2 from repository deeds;
+* unmapped, 284. The registry has no row for any of them. For 246 no deed was
+  found, 34 deeds carry a `#u8` literal, 2 carry `#u5` and 2 have no `:repo-uuid`;
+* skipped, 3: `cicd-suite`, `gv-clade-index` and `panic-attack`;
+* failed, 0.
+
+A second load updated 582 octads and created none. `GET
+/api/v1/octads/repo-health-7c88fa4f-896d-8d24-8389-196be4697013` returns panll: 83
+weak points (Critical 4, High 17, Medium 60, Low 2), as `scans/panll.json` records.
+
 == Known limits
 
 * Embeddings are f32. A value that f32 cannot hold exactly (such as `0.1`) reads back

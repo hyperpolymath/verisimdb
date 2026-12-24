@@ -16,6 +16,7 @@ pub mod octad_io;
 pub mod proof_attempts;
 pub mod rbac;
 pub mod regenerator;
+pub mod scan_load;
 pub mod schema;
 pub mod transaction;
 pub mod vcl;
