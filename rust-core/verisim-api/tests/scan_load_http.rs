@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MPL-2.0
+// SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell (hyperpolymath) <j.d.a.jewell@open.ac.uk>
+
+//! The scan loader against a real server: scans in a temporary directory
+//! are loaded over HTTP, then read back with `GET /api/v1/octads/{id}`.
+//!
+//! The scans and the registry here are small stand-ins written by the
+//! test.  The run over the real `verisimdb-data/scans` is recorded in the
+//! PR and in `docs/octad-schema.adoc`, because that data lives in another
+//! repository.
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use verisim_api::scan_load::{load_scans, LoadOptions, Registry};
+use verisim_api::schema::decode_read;
+use verisim_api::{build_router, mount_with_prefix, ApiConfig, AppState};
+
+const PANLL: &str = "7c88fa4f-896d-8d24-8389-196be4697013";
+const SOLO: &str = "0b6f8a52-3c1e-8d2a-9f60-1a2b3c4d5e6f";
+
+async fn start() -> String {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let config = ApiConfig::default();
+    let prefix = config.version_prefix.clone();
+    let state = AppState::new_async(config).await.expect("state");
+    let app = mount_with_prefix(build_router(state), &prefix);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    format!("http://{addr}{prefix}")
+}
+
+fn write(dir: &Path, name: &str, text: &str) {
+    std::fs::write(dir.join(name), text).expect("write fixture");
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "verisim-scan-load-http-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("scans")).expect("mkdir");
+    std::fs::create_dir_all(dir.join("deeds")).expect("mkdir");
+    dir
+}
+
+#[tokio::test]
+async fn scans_load_keyed_by_chora_id_and_read_back() {
+    let server = start().await;
+    let dir = temp_dir("main");
+    let scans = dir.join("scans");
+    let deeds = dir.join("deeds");
+    let panll = json!({
+        "language": "affinescript",
+        "schema_version": "2.6",
+        "weak_points": [
+            {"category": "InsecureProtocol", "severity": "Medium", "location": "a.yml"},
+            {"category": "PanicPath", "severity": "Critical", "location": "b.rs"},
+            {"category": "PanicPath", "severity": "Critical", "location": "c.rs"}
+        ]
+    });
+    write(&scans, "panll.json", &panll.to_string());
+    // The same repository under an earlier name: not loaded over panll.
+    write(&scans, "panll-old.json", r#"{"weak_points":[]}"#);
+    write(&scans, "solo.json", r#"{"weak_points":null}"#);
+    write(&scans, "nowhere.json", r#"{"weak_points":[]}"#);
+    write(&scans, "u8only.json", r#"{"weak_points":[]}"#);
+    write(&scans, "broken.json", "[1,2");
+    std::fs::create_dir_all(scans.join("octads")).expect("mkdir");
+    write(
+        &deeds,
+        "solo_chora.deed",
+        &format!("(deed :repo-uuid #uuid\"{SOLO}\")"),
+    );
+    write(
+        &deeds,
+        "u8only_chora.deed",
+        "(deed :repo-uuid #u8\"chora-registry:github.com/hyperpolymath/u8only\")",
+    );
+    let registry = Registry::from_json(
+        &format!(r#"[{{"name":"panll","uuid":"{PANLL}"}}]"#),
+        Some(&format!(
+            r#"[{{"name":"panll","uuid":"{PANLL}","former":[{{"github":"hyperpolymath/panll-old"}}]}}]"#
+        )),
+    )
+    .expect("registry");
+    let opts = LoadOptions {
+        server: server.clone(),
+        scans: scans.clone(),
+        registry,
+        deeds: Some(deeds),
+        source_prefix: "verisimdb-data@test/scans".to_string(),
+    };
+    let client = reqwest::Client::builder().build().expect("client");
+
+    let report = load_scans(&client, &opts).await.expect("load");
+    let by_label = |label: &str| {
+        report
+            .rows
+            .iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no row for {label}"))
+            .clone()
+    };
+    assert_eq!(report.rows.len(), 6, "the octads/ directory is not a scan");
+    assert_eq!(report.mapped(), 2, "panll and solo");
+    assert_eq!(report.unmapped(), 2, "nowhere and u8only");
+    assert_eq!(report.skipped(), 1, "panll-old");
+    assert_eq!(report.failed(), 1, "broken");
+    assert_eq!(by_label("panll").class, "registry");
+    assert_eq!(by_label("solo").class, "repo-deed");
+    assert_eq!(by_label("panll-old").status, "skipped");
+    assert!(by_label("u8only").detail.contains("#u8"));
+
+    // panll reads back under its chora id, with its counts and its label.
+    let id = by_label("panll").octad_id.expect("panll id");
+    assert_eq!(id, format!("repo-health-{PANLL}"));
+    let text = client
+        .get(format!("{server}/octads/{id}"))
+        .send()
+        .await
+        .expect("get")
+        .text()
+        .await
+        .expect("body");
+    let read = decode_read(&text).expect("the served body is a schema read");
+    let repo: Value = serde_json::to_value(read.repo.expect("repo")).expect("json");
+    assert_eq!(
+        repo,
+        json!({"label": "panll", "chora": {"mapped": {"uuid": PANLL, "source": "chora-registry"}}})
+    );
+    let m = read.metadata.entries();
+    assert_eq!(m["scan.weak_points"], "3");
+    assert_eq!(m["scan.critical"], "2");
+    assert_eq!(m["scan.medium"], "1");
+    assert_eq!(m["scan.language"], "affinescript");
+    assert_eq!(read.document.expect("document").title, "panll");
+    assert_eq!(
+        read.semantic.expect("semantic").types,
+        vec!["verisim:RepoHealthScan".to_string()]
+    );
+
+    // An unmapped repository reads back as unmapped, not with a made-up id.
+    let id = by_label("nowhere").octad_id.expect("nowhere id");
+    let text = client
+        .get(format!("{server}/octads/{id}"))
+        .send()
+        .await
+        .expect("get")
+        .text()
+        .await
+        .expect("body");
+    let read = decode_read(&text).expect("read");
+    let repo: Value = serde_json::to_value(read.repo.expect("repo")).expect("json");
+    assert_eq!(repo, json!({"label": "nowhere", "chora": "unmapped"}));
+
+    // A second load updates the same octads instead of adding more.
+    let again = load_scans(&client, &opts).await.expect("reload");
+    assert_eq!(again.mapped(), 2);
+    assert!(again
+        .rows
+        .iter()
+        .filter(|r| r.status != "failed" && r.status != "skipped")
+        .all(|r| r.status == "updated"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
