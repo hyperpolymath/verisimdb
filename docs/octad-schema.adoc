@@ -131,7 +131,7 @@ be represented. In Rust, `OctadRead::validate` checks it.
 
 == ECHIDNA's `OctadPayload` and the schema
 
-ECHIDNA (`src/rust/verisim_bridge.rs`, at echidna `85e65803`) sends an 8-modality
+ECHIDNA (its `verisim_bridge` module, hyperpolymath/echidna at `85e65803`) sends an 8-modality
 `OctadPayload`. VeriSim refuses it with 422 `unknown field \`key\``, and so does the
 schema (fixture `write/reject-echidna-octad-payload.json`). The schema keeps
 VeriSim's flat field names, because every other writer (PanLL, the Elixir layer, the

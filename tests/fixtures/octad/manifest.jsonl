@@ -1,4 +1,4 @@
-{"comment":"SPDX-License-Identifier: MPL-2.0. One fixture per line: shape, verdict, the exact Idris DecodeError (reject), and a substring of the Rust error (reject). Checked by scripts/check-octad-schema.sh and rust-core/verisim-api/tests/octad_schema_fixtures.rs."}
+{"comment":"One fixture per line: shape, verdict, the exact Idris DecodeError (reject), and a substring of the Rust error (reject). Checked by scripts/check-octad-schema.sh and rust-core/verisim-api/tests/octad_schema_fixtures.rs. Licensed as tests/** in REUSE.toml."}
 {"file":"write/accept-minimal-title.json","shape":"write","verdict":"accept"}
 {"file":"write/accept-legacy-octad-request.json","shape":"write","verdict":"accept"}
 {"file":"write/accept-repo-mapped.json","shape":"write","verdict":"accept"}
