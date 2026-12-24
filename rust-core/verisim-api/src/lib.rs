@@ -12,9 +12,11 @@ pub mod federation;
 pub mod graphql;
 pub mod groove;
 pub mod grpc;
+pub mod octad_io;
 pub mod proof_attempts;
 pub mod rbac;
 pub mod regenerator;
+pub mod schema;
 pub mod transaction;
 pub mod vcl;
 pub mod vclt_gate;
@@ -46,9 +48,8 @@ use verisim_normalizer::regeneration::{
 };
 use verisim_normalizer::{create_default_normalizer, Normalizer, NormalizerStatus};
 use verisim_octad::{
-    BoundingBox, Coordinates, InMemoryOctadStore, OctadConfig, OctadDocumentInput, OctadGraphInput,
-    OctadId, OctadInput, OctadProvenanceInput, OctadSemanticInput, OctadSnapshot,
-    OctadSpatialInput, OctadStore, OctadTensorInput, OctadVectorInput, ProvenanceStore,
+    BoundingBox, Coordinates, InMemoryOctadStore, OctadConfig, OctadId, OctadInput,
+    OctadProvenanceInput, OctadSnapshot, OctadStore, OctadTensorInput, ProvenanceStore,
     SpatialStore,
 };
 use verisim_planner::{
@@ -135,6 +136,18 @@ pub enum ApiError {
     #[error("Not implemented: {0}")]
     NotImplemented(String),
 
+    /// The request names something that already exists (409).
+    #[error("Conflict: {0}")]
+    Conflict(String),
+
+    /// The body is JSON but the octad schema refuses it (422).
+    #[error("Unprocessable: {0}")]
+    Unprocessable(String),
+
+    /// The body is not `application/json` (415).
+    #[error("Unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     /// The VCL-total gate rendered a verdict and it was "inadmissible".
     #[error("Rejected by the VCL-total gate: {}", .0.join("; "))]
     GateRejected(Vec<String>),
@@ -151,6 +164,11 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             ApiError::NotImplemented(msg) => (StatusCode::NOT_IMPLEMENTED, msg.clone()),
+            ApiError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            ApiError::Unprocessable(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
+            ApiError::UnsupportedMediaType(msg) => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg.clone())
+            }
             ApiError::GateRejected(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
             ApiError::GateUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
             ApiError::Internal(msg) => {
@@ -286,7 +304,12 @@ pub struct HealthResponse {
     pub degraded_reason: Option<String>,
 }
 
-/// Octad create/update request
+/// The earlier octad create/update request, kept as a client-side type.
+///
+/// The server no longer judges bodies with it: `POST` and `PUT /octads` are
+/// judged by the octad schema (`schema::OctadWrite`, defined in
+/// `src/abi/VeriSimDB/ABI/OctadSchema.idr`), which accepts every body this
+/// type serialises to.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OctadRequest {
@@ -338,90 +361,6 @@ pub struct SpatialRequest {
     pub srid: Option<u32>,
     /// Spatial properties
     pub properties: Option<std::collections::HashMap<String, String>>,
-}
-
-impl OctadRequest {
-    /// Refuse payloads that would silently lose a supplied field.
-    fn validate(&self) -> Result<(), ApiError> {
-        if self.body.is_some() && self.title.is_none() {
-            return Err(ApiError::BadRequest(
-                "body requires title; omitting it would discard document content".to_string(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Convert to OctadInput
-    fn to_octad_input(&self) -> OctadInput {
-        let mut input = OctadInput::default();
-
-        if let (Some(title), Some(body)) = (&self.title, &self.body) {
-            input.document = Some(OctadDocumentInput {
-                title: title.clone(),
-                body: body.clone(),
-                fields: std::collections::HashMap::new(),
-            });
-        } else if let Some(title) = &self.title {
-            input.document = Some(OctadDocumentInput {
-                title: title.clone(),
-                body: String::new(),
-                fields: std::collections::HashMap::new(),
-            });
-        }
-
-        if let Some(embedding) = &self.embedding {
-            input.vector = Some(OctadVectorInput {
-                embedding: embedding.clone(),
-                model: None,
-            });
-        }
-
-        if let Some(types) = &self.types {
-            input.semantic = Some(OctadSemanticInput {
-                types: types.clone(),
-                properties: std::collections::HashMap::new(),
-            });
-        }
-
-        if let Some(relationships) = &self.relationships {
-            input.graph = Some(OctadGraphInput {
-                relationships: relationships.clone(),
-            });
-        }
-
-        if let Some(tensor) = &self.tensor {
-            input.tensor = Some(OctadTensorInput {
-                shape: tensor.shape.clone(),
-                data: tensor.data.clone(),
-            });
-        }
-
-        if let Some(provenance) = &self.provenance {
-            input.provenance = Some(OctadProvenanceInput {
-                event_type: provenance.event_type.clone(),
-                actor: provenance.actor.clone(),
-                source: provenance.source.clone(),
-                description: provenance.description.clone(),
-            });
-        }
-
-        if let Some(spatial) = &self.spatial {
-            input.spatial = Some(OctadSpatialInput {
-                latitude: spatial.latitude,
-                longitude: spatial.longitude,
-                altitude: spatial.altitude,
-                geometry_type: spatial.geometry_type.clone(),
-                srid: spatial.srid,
-                properties: spatial.properties.clone().unwrap_or_default(),
-            });
-        }
-
-        if let Some(metadata) = &self.metadata {
-            input.metadata = metadata.clone();
-        }
-
-        input
-    }
 }
 
 /// Tensor data in request
@@ -1085,20 +1024,45 @@ async fn list_octads_handler(
     Ok(Json(responses))
 }
 
-/// Create octad handler
+/// Map a store error on a write to the HTTP answer it deserves.
+fn store_write_error(id: &str, e: verisim_octad::OctadError) -> ApiError {
+    match e {
+        verisim_octad::OctadError::NotFound(_) => {
+            ApiError::NotFound(format!("Octad {} not found", id))
+        }
+        verisim_octad::OctadError::AlreadyExists(what) => {
+            ApiError::Conflict(format!("Octad {what} already exists"))
+        }
+        verisim_octad::OctadError::ValidationError(msg) => ApiError::BadRequest(msg),
+        _ => ApiError::Internal(e.to_string()),
+    }
+}
+
+/// Create octad handler.  The body is judged by the octad schema
+/// (`schema::OctadWrite`); a chosen `id` is honoured, or refused with 409
+/// when it is taken.
 #[instrument(skip(state, request))]
 async fn create_octad_handler(
     State(state): State<AppState>,
-    Json(request): Json<OctadRequest>,
+    octad_io::OctadWriteBody(request): octad_io::OctadWriteBody,
 ) -> Result<(StatusCode, Json<OctadResponse>), ApiError> {
-    request.validate()?;
-    let input = request.to_octad_input();
+    let input = octad_io::write_to_input(&request, None)?;
 
-    let octad = state
-        .octad_store
-        .create(input)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let octad = match octad_io::chosen_id(&request) {
+        Some(id) => {
+            let shown = id.to_string();
+            state
+                .octad_store
+                .create_with_id(id, input)
+                .await
+                .map_err(|e| store_write_error(&shown, e))?
+        }
+        None => state
+            .octad_store
+            .create(input)
+            .await
+            .map_err(|e| store_write_error("(new)", e))?,
+    };
 
     // Measure cross-modal drift for the new entity (best-effort bookkeeping;
     // never fails the write).
@@ -1108,12 +1072,13 @@ async fn create_octad_handler(
     Ok((StatusCode::CREATED, Json(OctadResponse::from(&octad))))
 }
 
-/// Get octad handler
+/// Get octad handler: the octad in the schema's read shape
+/// (`schema::OctadRead`), its summary followed by its stored content.
 #[instrument(skip(state))]
 async fn get_octad_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<OctadResponse>, ApiError> {
+) -> Result<Json<schema::OctadRead>, ApiError> {
     validate_octad_id(&id)?;
     let octad_id = OctadId::new(&id);
 
@@ -1124,35 +1089,41 @@ async fn get_octad_handler(
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("Octad {} not found", id)))?;
 
-    Ok(Json(OctadResponse::from(&octad)))
+    Ok(Json(
+        octad_io::read_octad(&state.octad_store, &octad).await?,
+    ))
 }
 
-/// Update octad handler
+/// Update octad handler.  The body is judged by the octad schema; an `id`
+/// in it must name the octad in the path.
 #[instrument(skip(state, request))]
 async fn update_octad_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(request): Json<OctadRequest>,
+    octad_io::OctadWriteBody(request): octad_io::OctadWriteBody,
 ) -> Result<Json<OctadResponse>, ApiError> {
     validate_octad_id(&id)?;
     let octad_id = OctadId::new(&id);
-    request.validate()?;
-    let input = request.to_octad_input();
+    if let Some(chosen) = &request.id {
+        if chosen.as_str() != id {
+            return Err(ApiError::BadRequest(format!(
+                "body id `{}` does not name the octad in the path (`{id}`)",
+                chosen.as_str()
+            )));
+        }
+    }
 
     // The pre-update modality set is the schema baseline: an update that
     // silently drops a previously-populated modality is schema drift.
     let previous = state.octad_store.get(&octad_id).await.ok().flatten();
+    let existing_semantic = previous.as_ref().and_then(octad_io::semantic_of);
+    let input = octad_io::write_to_input(&request, existing_semantic.as_ref())?;
 
     let octad = state
         .octad_store
         .update(&octad_id, input)
         .await
-        .map_err(|e| match e {
-            verisim_octad::OctadError::NotFound(_) => {
-                ApiError::NotFound(format!("Octad {} not found", id))
-            }
-            _ => ApiError::Internal(e.to_string()),
-        })?;
+        .map_err(|e| store_write_error(&id, e))?;
 
     let baseline = previous.as_ref().map(drift_compute::present_modalities);
     let report =

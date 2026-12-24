@@ -9,6 +9,17 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Changed — octads are written and read back through the octad schema (2026-12-24)
+
+- *`GET /api/v1/octads/{id}` returns the stored content*, in the read shape of the octad schema (`src/abi/VeriSimDB/ABI/OctadSchema.idr`, `docs/octad-schema.adoc`): the summary it returned before, then `repo`, `document`, `embedding`, `semantic`, `relationships`, `tensor`, `spatial` and `metadata`. Before, it returned the summary only and the content could not be read back over HTTP. The response is checked against the schema before it is sent.
+- *`POST` and `PUT /octads` are judged by the schema*: the earlier fields keep their names and meanings, and `id`, `repo` and `properties` are new. Bodies of the wrong shape get 422 (as before), malformed JSON 400, a broken rule (`body` without `title`) 400, and a body that is not `application/json` 415. A chosen `id` is honoured. It is refused with 409 when it names a live octad, or one that was deleted, because the deleted octad's history is kept. A `PUT` body `id` must name the octad in the path.
+- *Metadata is no longer discarded*: it was accepted and then dropped. A key that any write supplies now reads back, and the latest value wins. Metadata is kept in the temporal snapshots, so it is exactly as durable as the version history. Keys under `verisim:` are reserved (the server keeps `repo` there) and are refused in writes.
+- *Spatial `geometry_type`*: a name the spatial modality does not store is refused with 400. It used to be stored as a point.
+- *A vector of the wrong dimension* gets 400 instead of 500.
+- *Updates keep what they do not supply* in the semantic modality: a write with only `types` or only `properties` keeps the other.
+- *Default bind on a host without IPv6*: with `VERISIM_HOST` unset, the server used to fail at start (`Address family not supported by protocol`) on kernels and containers without IPv6. It now listens on `127.0.0.1` only and logs a warning. `VERISIM_HOST` or `VERISIM_ENABLE_IPV4=true` choose otherwise; a `VERISIM_HOST` that cannot be bound is still an error.
+- *Store*: `OctadStore::create_with_id`, `OctadError::AlreadyExists`, and `InMemoryOctadStore::{relationships, metadata}`.
+
 === Added — the compiled NIF is now tested inside the BEAM (2026-11-30)
 
 - *`elixir-orchestration/test/verisim/nif_bridge_loaded_test.exs`* (new, tag `:nif`) loads the real `libverisim_nif.so` and checks every operation returns exactly `{:error, :not_implemented}`. The pure-Elixir fallback answers `{:error, :nif_not_loaded}`, so the exact atom proves the compiled Rust NIF ran. Until now the NIF had never been executed under test: CI never built it, so the existing transport tests only reached the fallback. This pins the fail-loudly property that replaced the old fake-success NIF (silent data loss).

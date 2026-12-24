@@ -2,7 +2,9 @@
 //! VeriSimDB API server binary
 //!
 //! Starts the HTTP API server for VeriSimDB.
-//! Defaults to IPv6-only ([::]). Set VERISIM_ENABLE_IPV4=true for dual-stack.
+//! Defaults to IPv6-only ([::]). Set VERISIM_ENABLE_IPV4=true for dual-stack,
+//! or VERISIM_HOST to choose the address. With VERISIM_HOST unset and no IPv6
+//! on the host, it listens on 127.0.0.1 only and logs a warning.
 //! Set VERISIM_TLS_CERT and VERISIM_TLS_KEY for HTTPS mode.
 
 use verisim_api::ApiConfig;
@@ -43,8 +45,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let persist_dir = std::env::var("VERISIM_PERSISTENCE_DIR").ok();
 
+    // VERISIM_HOST, when set, is used as given (a failure to bind it is an
+    // error). Unset, the default above is used, unless it is the IPv6
+    // wildcard and this host has no IPv6 (a kernel or container without
+    // it refuses [::] with "address family not supported"): then the
+    // server listens on 127.0.0.1 only and says so. Loopback, not 0.0.0.0,
+    // because opening every IPv4 interface stays an explicit choice
+    // (VERISIM_ENABLE_IPV4 or VERISIM_HOST).
+    let host = match std::env::var("VERISIM_HOST") {
+        Ok(host) => host,
+        Err(_) if default_host == "[::]" && !ipv6_available() => {
+            tracing::warn!(
+                "IPv6 is not available on this host: listening on 127.0.0.1 only. \
+                 Set VERISIM_HOST (for example 0.0.0.0) or VERISIM_ENABLE_IPV4=true \
+                 to listen elsewhere."
+            );
+            "127.0.0.1".to_string()
+        }
+        Err(_) => default_host,
+    };
+
     let config = ApiConfig {
-        host: std::env::var("VERISIM_HOST").unwrap_or(default_host),
+        host,
         port: std::env::var("VERISIM_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -112,4 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// Whether this host can open an IPv6 socket at all. Binding the IPv6
+/// loopback on an ephemeral port is the probe; the socket is closed at once.
+fn ipv6_available() -> bool {
+    std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok()
 }
