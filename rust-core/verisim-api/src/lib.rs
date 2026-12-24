@@ -15,6 +15,7 @@ pub mod grpc;
 pub mod proof_attempts;
 pub mod rbac;
 pub mod regenerator;
+pub mod schema;
 pub mod transaction;
 pub mod vcl;
 pub mod vclt_gate;
