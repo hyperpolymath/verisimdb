@@ -1,0 +1,36 @@
+{"comment":"One fixture per line: shape, verdict, the exact Idris DecodeError (reject), and a substring of the Rust error (reject). Checked by scripts/check-octad-schema.sh and rust-core/verisim-api/tests/octad_schema_fixtures.rs. Licensed as tests/** in REUSE.toml."}
+{"file":"write/accept-minimal-title.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-legacy-octad-request.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-repo-mapped.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-repo-unmapped.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-repo-deed-source.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-null-optionals.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-echidna-mapped.json","shape":"write","verdict":"accept"}
+{"file":"write/accept-scan-octad.json","shape":"write","verdict":"accept"}
+{"file":"write/reject-echidna-octad-payload.json","idris_error":"UnknownField \"key\"","rust_error":"unknown field `key`","shape":"write","verdict":"reject"}
+{"file":"write/reject-body-without-title.json","idris_error":"BodyWithoutTitle","rust_error":"body requires title","shape":"write","verdict":"reject"}
+{"file":"write/reject-empty-string-uuid.json","idris_error":"BadChoraUuid \"\"","rust_error":"invalid chora uuid ``","shape":"write","verdict":"reject"}
+{"file":"write/reject-empty-string-chora.json","idris_error":"BadChora","rust_error":"chora must be \"unmapped\" or {\"mapped\":","shape":"write","verdict":"reject"}
+{"file":"write/reject-uppercase-uuid.json","idris_error":"BadChoraUuid \"7C88FA4F-896D-8D24-8389-196BE4697013\"","rust_error":"invalid chora uuid `7C88FA4F","shape":"write","verdict":"reject"}
+{"file":"write/reject-empty-label.json","idris_error":"EmptyRepoLabel","rust_error":"repo label must not be empty","shape":"write","verdict":"reject"}
+{"file":"write/reject-missing-chora.json","idris_error":"MissingField \"chora\"","rust_error":"missing field `chora`","shape":"write","verdict":"reject"}
+{"file":"write/reject-unknown-source.json","idris_error":"BadChoraSource \"github\"","rust_error":"unknown chora uuid source `github`","shape":"write","verdict":"reject"}
+{"file":"write/reject-chora-extra-member.json","idris_error":"BadChora","rust_error":"chora must be \"unmapped\" or {\"mapped\":","shape":"write","verdict":"reject"}
+{"file":"write/reject-reserved-metadata-key.json","idris_error":"ReservedMetadataKey \"verisim:repo.label\"","rust_error":"reserved metadata key `verisim:repo.label`","shape":"write","verdict":"reject"}
+{"file":"write/reject-duplicate-field.json","idris_error":"DuplicateField \"title\"","rust_error":"duplicate field `title`","shape":"write","verdict":"reject"}
+{"file":"write/reject-duplicate-metadata-key.json","idris_error":"DuplicateKey \"k\"","rust_error":"duplicate key `k`","shape":"write","verdict":"reject"}
+{"file":"write/reject-bad-octad-key.json","idris_error":"BadOctadKey \"has space\"","rust_error":"invalid octad key `has space`","shape":"write","verdict":"reject"}
+{"file":"write/reject-unknown-nested-field.json","idris_error":"UnknownField \"dtype\"","rust_error":"unknown field `dtype`","shape":"write","verdict":"reject"}
+{"file":"write/reject-srid-fraction.json","idris_error":"WrongType \"srid\"","rust_error":"invalid type: floating point `4326.0`, expected u32","shape":"write","verdict":"reject"}
+{"file":"write/reject-srid-negative.json","idris_error":"OutOfRange \"srid\"","rust_error":"invalid value: integer `-1`, expected u32","shape":"write","verdict":"reject"}
+{"file":"write/reject-bad-value-before-unknown-key.json","idris_error":"WrongType \"title\"","rust_error":"invalid type: integer `5`, expected a string","shape":"write","verdict":"reject"}
+{"file":"write/reject-not-an-object.json","idris_error":"ExpectedObject \"octad\"","rust_error":"invalid type: sequence, expected struct OctadWrite","shape":"write","verdict":"reject"}
+{"file":"read/accept-summary-only.json","shape":"read","verdict":"accept"}
+{"file":"read/accept-full.json","shape":"read","verdict":"accept"}
+{"file":"read/accept-scan-octad.json","shape":"read","verdict":"accept"}
+{"file":"read/reject-document-flag-lies.json","idris_error":"FlagMismatch \"document\"","rust_error":"has_document disagrees with the document content","shape":"read","verdict":"reject"}
+{"file":"read/reject-provenance-flag-lies.json","idris_error":"FlagMismatch \"provenance\"","rust_error":"has_provenance disagrees with the provenance content","shape":"read","verdict":"reject"}
+{"file":"read/reject-missing-metadata.json","idris_error":"MissingField \"metadata\"","rust_error":"missing field `metadata`","shape":"read","verdict":"reject"}
+{"file":"read/reject-reserved-key-in-read.json","idris_error":"ReservedMetadataKey \"verisim:repo.label\"","rust_error":"reserved metadata key `verisim:repo.label`","shape":"read","verdict":"reject"}
+{"file":"write/reject-array-for-nested-object.json","idris_error":"ExpectedObject \"tensor\"","rust_error":"invalid type: sequence, expected struct TensorContent","shape":"write","verdict":"reject"}
+{"file":"write/reject-empty-array.json","idris_error":"ExpectedObject \"octad\"","rust_error":"invalid type: sequence, expected struct OctadWrite","shape":"write","verdict":"reject"}

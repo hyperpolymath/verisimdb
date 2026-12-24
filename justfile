@@ -31,6 +31,11 @@ build-all: build build-elixir
 build-abi:
     cd src/abi && idris2 --build hypatia-abi.ipkg
 
+# Judge every octad schema fixture with Idris2 (the Rust half is cargo test)
+check-octad-schema:
+    bash scripts/check-octad-schema.sh
+    cargo test --locked -p verisim-api --test octad_schema_fixtures
+
 # Build Zig FFI bridge
 build-ffi:
     cd ffi/zig && zig build
