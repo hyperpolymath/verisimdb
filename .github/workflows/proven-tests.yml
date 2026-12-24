@@ -23,6 +23,9 @@ on:
       - 'verification/**'
       - 'formal/**'
       - 'src/abi/**'
+      - 'tests/fixtures/octad/**'
+      - 'scripts/check-octad-schema.sh'
+      - 'scripts/octad-schema/**'
       - 'scripts/ci/test-evidence.sh'
       - '.github/workflows/proven-tests.yml'
   push:
@@ -31,6 +34,9 @@ on:
       - 'verification/**'
       - 'formal/**'
       - 'src/abi/**'
+      - 'tests/fixtures/octad/**'
+      - 'scripts/check-octad-schema.sh'
+      - 'scripts/octad-schema/**'
       - 'scripts/ci/test-evidence.sh'
       - '.github/workflows/proven-tests.yml'
   schedule:
@@ -104,3 +110,12 @@ jobs:
           (cd .proven-tests-and-benches && idris2 --build proven-tests.ipkg && idris2 --install proven-tests.ipkg)
           (cd verification/proven-tests && idris2 --build verisimdb-proven.ipkg)
           verification/proven-tests/build/exec/verisimdb-proven-tests
+      - name: Octad wire schema (src/abi/VeriSimDB/ABI/OctadSchema.idr) judges every fixture
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.idris2/bin:$PATH"
+          for libdir in "$HOME"/.idris2/idris2-*/lib; do
+            export LD_LIBRARY_PATH="$libdir:${LD_LIBRARY_PATH:-}"
+          done
+          rustc --version
+          bash scripts/check-octad-schema.sh

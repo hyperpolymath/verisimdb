@@ -54,6 +54,8 @@ where
     octads: Arc<RwLock<HashMap<String, OctadStatus>>>,
     /// ACID transaction manager for cross-modality atomicity
     txn_manager: Arc<TransactionManager>,
+    /// Serialises creates under a client-chosen key (see `create_with_id`).
+    create_gate: Arc<tokio::sync::Mutex<()>>,
     /// Optional write-ahead log for crash recovery.
     /// When present, all modality writes are logged before execution.
     wal: Option<Arc<tokio::sync::Mutex<WalWriter>>>,
@@ -106,6 +108,7 @@ where
             config,
             octads: Arc::new(RwLock::new(HashMap::new())),
             txn_manager: Arc::new(TransactionManager::new()),
+            create_gate: Arc::new(tokio::sync::Mutex::new(())),
             wal: None,
             graph,
             vector,
@@ -698,131 +701,9 @@ where
         }
     }
 
-    /// Load a complete Octad from all stores
-    async fn load_octad(&self, id: &OctadId) -> Result<Option<Octad>, OctadError> {
-        let octads = self.octads.read().await;
-        let status = match octads.get(id.as_str()) {
-            Some(s) => s.clone(),
-            None => return Ok(None),
-        };
-        drop(octads);
-
-        // Load each modality
-        let graph_node = if status.modality_status.graph {
-            Some(GraphNode::new(id.to_iri(&self.config.base_iri)))
-        } else {
-            None
-        };
-
-        let embedding = if status.modality_status.vector {
-            self.vector
-                .get(id.as_str())
-                .await
-                .map_err(|e| OctadError::ModalityError {
-                    modality: "vector".to_string(),
-                    message: e.to_string(),
-                })?
-        } else {
-            None
-        };
-
-        let document = if status.modality_status.document {
-            self.document
-                .get(id.as_str())
-                .await
-                .map_err(|e| OctadError::ModalityError {
-                    modality: "document".to_string(),
-                    message: e.to_string(),
-                })?
-        } else {
-            None
-        };
-
-        let tensor = if status.modality_status.tensor {
-            self.tensor
-                .get(id.as_str())
-                .await
-                .map_err(|e| OctadError::ModalityError {
-                    modality: "tensor".to_string(),
-                    message: e.to_string(),
-                })?
-        } else {
-            None
-        };
-
-        let semantic = if status.modality_status.semantic {
-            self.semantic
-                .get_annotations(id.as_str())
-                .await
-                .map_err(|e| OctadError::ModalityError {
-                    modality: "semantic".to_string(),
-                    message: e.to_string(),
-                })?
-        } else {
-            None
-        };
-
-        let version_count = self
-            .temporal
-            .history(id.as_str(), 1000)
-            .await
-            .map(|h| h.len() as u64)
-            .unwrap_or(0);
-
-        // Load provenance chain length
-        let provenance_chain_length = if status.modality_status.provenance {
-            self.provenance
-                .get_chain(id.as_str())
-                .await
-                .map(|c| c.len() as u64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        // Load spatial data
-        let spatial_data = if status.modality_status.spatial {
-            self.spatial
-                .get(id.as_str())
-                .await
-                .map_err(|e| OctadError::ModalityError {
-                    modality: "spatial".to_string(),
-                    message: e.to_string(),
-                })?
-        } else {
-            None
-        };
-
-        Ok(Some(Octad {
-            id: id.clone(),
-            status,
-            graph_node,
-            embedding,
-            tensor,
-            semantic,
-            document,
-            version_count,
-            provenance_chain_length,
-            spatial_data,
-        }))
-    }
-}
-
-#[async_trait]
-impl<G, V, D, T, S, R, P, L> OctadStore for InMemoryOctadStore<G, V, D, T, S, R, P, L>
-where
-    G: GraphStore + 'static,
-    V: VectorStore + 'static,
-    D: DocumentStore + 'static,
-    T: TensorStore + 'static,
-    S: SemanticStore + 'static,
-    R: TemporalStore<Data = OctadSnapshot> + 'static,
-    P: ProvenanceStore + 'static,
-    L: SpatialStore + 'static,
-{
-    #[instrument(skip(self, input))]
-    async fn create(&self, input: OctadInput) -> Result<Octad, OctadError> {
-        let id = OctadId::generate();
+    /// Create an octad under the given key (the body of `create` and
+    /// `create_with_id`; the caller has settled that the key is free).
+    async fn create_entity(&self, id: OctadId, input: OctadInput) -> Result<Octad, OctadError> {
         let now = Timestamp::now();
         let entity_id_str = id.as_str().to_string();
 
@@ -1078,6 +959,219 @@ where
             provenance_chain_length,
             spatial_data,
         })
+    }
+
+    /// The octad's outgoing graph relationships, as `(predicate, target)`.
+    ///
+    /// Written relationships become IRIs under `base_iri`; this strips that
+    /// prefix again, so a relationship reads back as it was written.  An
+    /// edge written by another path keeps its full IRI (or literal value).
+    /// The graph keeps a set, so the result is sorted and has no repeats.
+    pub async fn relationships(&self, id: &OctadId) -> Result<Vec<(String, String)>, OctadError> {
+        let node = GraphNode::new(id.to_iri(&self.config.base_iri));
+        let edges = self
+            .graph
+            .outgoing(&node)
+            .await
+            .map_err(|e| OctadError::ModalityError {
+                modality: "graph".to_string(),
+                message: e.to_string(),
+            })?;
+        let prefix = format!("{}/", self.config.base_iri);
+        let local = |iri: &str| iri.strip_prefix(&prefix).unwrap_or(iri).to_string();
+        let mut out: Vec<(String, String)> = edges
+            .iter()
+            .map(|edge| {
+                let target = match &edge.object {
+                    GraphObject::Node(n) => local(&n.iri),
+                    GraphObject::Literal { value, .. } => value.clone(),
+                };
+                (local(&edge.predicate.iri), target)
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The octad's metadata: every key any write since the octad was created
+    /// supplied, the latest value winning.  Metadata travels in the temporal
+    /// snapshots, so it is exactly as durable as the version history.
+    pub async fn metadata(&self, id: &OctadId) -> Result<HashMap<String, String>, OctadError> {
+        let created_at = match self.octads.read().await.get(id.as_str()) {
+            Some(status) => status.created_at,
+            None => return Err(OctadError::NotFound(id.to_string())),
+        };
+        let history = self
+            .temporal
+            .history(id.as_str(), usize::MAX)
+            .await
+            .map_err(|e| OctadError::ModalityError {
+                modality: "temporal".to_string(),
+                message: e.to_string(),
+            })?;
+        let mut metadata = HashMap::new();
+        // `history` is newest first; apply the oldest first so later writes win.
+        for version in history.iter().rev() {
+            if version.data.timestamp < created_at {
+                continue;
+            }
+            for (k, v) in &version.data.input.metadata {
+                metadata.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(metadata)
+    }
+
+    /// Load a complete Octad from all stores
+    async fn load_octad(&self, id: &OctadId) -> Result<Option<Octad>, OctadError> {
+        let octads = self.octads.read().await;
+        let status = match octads.get(id.as_str()) {
+            Some(s) => s.clone(),
+            None => return Ok(None),
+        };
+        drop(octads);
+
+        // Load each modality
+        let graph_node = if status.modality_status.graph {
+            Some(GraphNode::new(id.to_iri(&self.config.base_iri)))
+        } else {
+            None
+        };
+
+        let embedding = if status.modality_status.vector {
+            self.vector
+                .get(id.as_str())
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "vector".to_string(),
+                    message: e.to_string(),
+                })?
+        } else {
+            None
+        };
+
+        let document = if status.modality_status.document {
+            self.document
+                .get(id.as_str())
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "document".to_string(),
+                    message: e.to_string(),
+                })?
+        } else {
+            None
+        };
+
+        let tensor = if status.modality_status.tensor {
+            self.tensor
+                .get(id.as_str())
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "tensor".to_string(),
+                    message: e.to_string(),
+                })?
+        } else {
+            None
+        };
+
+        let semantic = if status.modality_status.semantic {
+            self.semantic
+                .get_annotations(id.as_str())
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "semantic".to_string(),
+                    message: e.to_string(),
+                })?
+        } else {
+            None
+        };
+
+        let version_count = self
+            .temporal
+            .history(id.as_str(), 1000)
+            .await
+            .map(|h| h.len() as u64)
+            .unwrap_or(0);
+
+        // Load provenance chain length
+        let provenance_chain_length = if status.modality_status.provenance {
+            self.provenance
+                .get_chain(id.as_str())
+                .await
+                .map(|c| c.len() as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        // Load spatial data
+        let spatial_data = if status.modality_status.spatial {
+            self.spatial
+                .get(id.as_str())
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "spatial".to_string(),
+                    message: e.to_string(),
+                })?
+        } else {
+            None
+        };
+
+        Ok(Some(Octad {
+            id: id.clone(),
+            status,
+            graph_node,
+            embedding,
+            tensor,
+            semantic,
+            document,
+            version_count,
+            provenance_chain_length,
+            spatial_data,
+        }))
+    }
+}
+
+#[async_trait]
+impl<G, V, D, T, S, R, P, L> OctadStore for InMemoryOctadStore<G, V, D, T, S, R, P, L>
+where
+    G: GraphStore + 'static,
+    V: VectorStore + 'static,
+    D: DocumentStore + 'static,
+    T: TensorStore + 'static,
+    S: SemanticStore + 'static,
+    R: TemporalStore<Data = OctadSnapshot> + 'static,
+    P: ProvenanceStore + 'static,
+    L: SpatialStore + 'static,
+{
+    #[instrument(skip(self, input))]
+    async fn create(&self, input: OctadInput) -> Result<Octad, OctadError> {
+        self.create_entity(OctadId::generate(), input).await
+    }
+
+    #[instrument(skip(self, input))]
+    async fn create_with_id(&self, id: OctadId, input: OctadInput) -> Result<Octad, OctadError> {
+        // One client-keyed create at a time, so two writers choosing the same
+        // key cannot both pass the existence check.
+        let _gate = self.create_gate.lock().await;
+        if self.octads.read().await.contains_key(id.as_str()) {
+            return Err(OctadError::AlreadyExists(id.to_string()));
+        }
+        // A deleted octad leaves its history (and some modality data)
+        // behind; reusing its key would graft that onto the new octad.
+        let used =
+            self.temporal
+                .history(id.as_str(), 1)
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "temporal".to_string(),
+                    message: e.to_string(),
+                })?;
+        if !used.is_empty() {
+            return Err(OctadError::AlreadyExists(format!("{id} (key used before)")));
+        }
+        self.create_entity(id, input).await
     }
 
     #[instrument(skip(self, input))]
@@ -1836,6 +1930,59 @@ mod tests {
         assert_eq!(
             title, "Version One",
             "at_time returned current state instead of historical snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_with_id_honours_the_key_and_refuses_it_once_used() {
+        let store = create_test_store();
+        let key = OctadId::new("chosen-key");
+        let input = OctadBuilder::new().with_document("T", "B").build();
+
+        let octad = store
+            .create_with_id(key.clone(), input.clone())
+            .await
+            .unwrap();
+        assert_eq!(octad.id, key);
+        assert!(matches!(
+            store.create_with_id(key.clone(), input.clone()).await,
+            Err(OctadError::AlreadyExists(_))
+        ));
+
+        // A deleted octad's key stays used: its history is kept.
+        store.delete(&key).await.unwrap();
+        assert!(matches!(
+            store.create_with_id(key, input).await,
+            Err(OctadError::AlreadyExists(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn metadata_accumulates_across_writes_and_relationships_read_back() {
+        let store = create_test_store();
+        let mut first = OctadBuilder::new()
+            .with_document("T", "B")
+            .with_relationships(vec![("depends_on", "b"), ("cites", "a")])
+            .build();
+        first.metadata.insert("k".to_string(), "1".to_string());
+        first.metadata.insert("kept".to_string(), "yes".to_string());
+        let octad = store.create(first).await.unwrap();
+
+        let mut second = OctadInput::default();
+        second.metadata.insert("k".to_string(), "2".to_string());
+        store.update(&octad.id, second).await.unwrap();
+
+        let metadata = store.metadata(&octad.id).await.unwrap();
+        assert_eq!(metadata.get("k").map(String::as_str), Some("2"));
+        assert_eq!(metadata.get("kept").map(String::as_str), Some("yes"));
+
+        let rels = store.relationships(&octad.id).await.unwrap();
+        assert_eq!(
+            rels,
+            vec![
+                ("cites".to_string(), "a".to_string()),
+                ("depends_on".to_string(), "b".to_string())
+            ]
         );
     }
 }
