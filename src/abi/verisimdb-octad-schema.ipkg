@@ -1,0 +1,13 @@
+-- SPDX-License-Identifier: MPL-2.0
+-- The octad wire schema (write and read shapes), defined once.
+-- Check: scripts/check-octad-schema.sh (builds this package, then checks
+-- every fixture in tests/fixtures/octad/ against it).
+package verisimdb-octad-schema
+
+version = 0.1.0
+sourcedir = "."
+builddir = "../../build/abi"
+
+opts = "--total"
+
+modules = VeriSimDB.ABI.OctadSchema
