@@ -11,7 +11,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use verisim_api::scan_load::{load_scans, LoadOptions, Registry};
+use verisim_api::scan_load::{plan_scans, send_planned, LoadOptions, Registry};
 use verisim_api::schema::decode_read;
 use verisim_api::{build_router, mount_with_prefix, ApiConfig, AppState};
 
@@ -98,7 +98,8 @@ async fn scans_load_keyed_by_chora_id_and_read_back() {
     };
     let client = reqwest::Client::builder().build().expect("client");
 
-    let report = load_scans(&client, &opts).await.expect("load");
+    let planned = plan_scans(&opts).expect("plan");
+    let report = send_planned(&client, &opts.server, planned).await;
     let by_label = |label: &str| {
         report
             .rows
@@ -160,7 +161,7 @@ async fn scans_load_keyed_by_chora_id_and_read_back() {
     assert_eq!(repo, json!({"label": "nowhere", "chora": "unmapped"}));
 
     // A second load updates the same octads instead of adding more.
-    let again = load_scans(&client, &opts).await.expect("reload");
+    let again = send_planned(&client, &opts.server, plan_scans(&opts).expect("plan")).await;
     assert_eq!(again.mapped(), 2);
     assert!(again
         .rows
