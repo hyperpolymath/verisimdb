@@ -788,9 +788,16 @@ impl OctadRead {
     }
 }
 
+/// Parse a write payload's shape, without the cross-field rules
+/// ([`OctadWrite::validate`]).  The HTTP edge answers the two differently:
+/// 422 for a body of the wrong shape, 400 for a broken rule.
+pub fn parse_write(json: &str) -> Result<OctadWrite, String> {
+    from_json_object(json).map_err(|e| e.to_string())
+}
+
 /// Parse and validate a write payload: the whole of the schema's judgement.
 pub fn decode_write(json: &str) -> Result<OctadWrite, String> {
-    let w: OctadWrite = from_json_object(json).map_err(|e| e.to_string())?;
+    let w = parse_write(json)?;
     w.validate().map_err(|e| e.to_string())?;
     Ok(w)
 }

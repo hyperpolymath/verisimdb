@@ -8,9 +8,34 @@ link:../src/abi/VeriSimDB/ABI/OctadSchema.idr[`src/abi/VeriSimDB/ABI/OctadSchema
 (owner decision, 2026-12-24: one octad schema, as an Idris2 ABI type; VeriSim and
 ECHIDNA both conform to it).
 
-Status: the schema and both checkers exist. The server does not serve it yet:
-`POST`/`PUT` still take the earlier `OctadRequest`, and `GET /octads/{id}` still
-returns the summary only. Adopting the schema in the handlers is a separate change.
+The server serves the schema. `POST`/`PUT /octads` judge bodies with
+`schema::OctadWrite` (`rust-core/verisim-api/src/octad_io.rs`). `GET /octads/{id}`
+returns `schema::OctadRead` and checks it against the schema before sending it.
+`rust-core/verisim-api/tests/octad_readback.rs` tests this over HTTP: it writes, reads
+back and compares, and it judges every served body with the schema's read decoder.
+
+== HTTP answers
+
+[cols="1,3"]
+|===
+|Status |When
+
+|201 / 200 |Written. The body is the summary (`id`, `status`, the `has_*` flags, the counts).
+|400 |Malformed JSON; `body` without `title`; an unknown `geometry_type`; an embedding of the wrong dimension; a `PUT` body `id` that does not name the octad in the path.
+|409 |A chosen `id` names a live octad, or a deleted one (its history is kept, so the key is never reused).
+|415 |The body is not `application/json`.
+|422 |Well-formed JSON that the schema refuses, with the schema's reason.
+|===
+
+How the server stores what the schema does not name:
+
+* `repo` is kept as one reserved metadata key, `verisim:repo`, so a later write
+  replaces it whole.
+* `metadata` is kept in the temporal snapshots. It reads back as every key any write
+  supplied, with the latest value winning, and it is exactly as durable as the version
+  history.
+* A write that supplies only `types`, or only `properties`, keeps the other; the two
+  are one modality.
 
 == How the correspondence is checked
 
