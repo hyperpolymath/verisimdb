@@ -64,6 +64,9 @@ pub enum OctadError {
 
     #[error("Validation error: {0}")]
     ValidationError(String),
+
+    #[error("Entity already exists: {0}")]
+    AlreadyExists(String),
 }
 
 /// Unique identifier for a Octad entity
@@ -310,6 +313,13 @@ pub struct Octad {
 pub trait OctadStore: Send + Sync {
     /// Create a new Octad entity
     async fn create(&self, input: OctadInput) -> Result<Octad, OctadError>;
+
+    /// Create a new Octad entity under a key the caller chose.
+    ///
+    /// Refused with [`OctadError::AlreadyExists`] when the key names a live
+    /// octad or one that was deleted (its history is kept, so the key is
+    /// never reused).
+    async fn create_with_id(&self, id: OctadId, input: OctadInput) -> Result<Octad, OctadError>;
 
     /// Update an existing Octad
     async fn update(&self, id: &OctadId, input: OctadInput) -> Result<Octad, OctadError>;

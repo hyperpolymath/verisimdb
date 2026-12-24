@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+= The octad wire schema
+:toc:
+
+The JSON that writers send to `POST /api/v1/octads` (and `PUT /api/v1/octads/{id}`),
+and the JSON that `GET /api/v1/octads/{id}` returns, are defined once, in Idris2:
+link:../src/abi/VeriSimDB/ABI/OctadSchema.idr[`src/abi/VeriSimDB/ABI/OctadSchema.idr`]
+(owner decision, 2026-12-24: one octad schema, as an Idris2 ABI type; VeriSim and
+ECHIDNA both conform to it).
+
+The server serves the schema. `POST`/`PUT /octads` judge bodies with
+`schema::OctadWrite` (`rust-core/verisim-api/src/octad_io.rs`). `GET /octads/{id}`
+returns `schema::OctadRead` and checks it against the schema before sending it.
+`rust-core/verisim-api/tests/octad_readback.rs` tests this over HTTP: it writes, reads
+back and compares, and it judges every served body with the schema's read decoder.
+
+== HTTP answers
+
+[cols="1,3"]
+|===
+|Status |When
+
+|201 / 200 |Written. The body is the summary (`id`, `status`, the `has_*` flags, the counts).
+|400 |Malformed JSON; `body` without `title`; an unknown `geometry_type`; an embedding of the wrong dimension; a `PUT` body `id` that does not name the octad in the path.
+|409 |A chosen `id` names a live octad, or a deleted one (its history is kept, so the key is never reused).
+|415 |The body is not `application/json`.
+|422 |Well-formed JSON that the schema refuses, with the schema's reason.
+|===
+
+How the server stores what the schema does not name:
+
+* `repo` is kept as one reserved metadata key, `verisim:repo`, so a later write
+  replaces it whole.
+* `metadata` is kept in the temporal snapshots. It reads back as every key any write
+  supplied, with the latest value winning, and it is exactly as durable as the version
+  history.
+* A write that supplies only `types`, or only `properties`, keeps the other; the two
+  are one modality.
+
+== How the correspondence is checked
+
+The Rust serde types in `rust-core/verisim-api/src/schema.rs` conform to the Idris
+definition. Nothing asserts that; two checkers judge the same fixture files and must
+reach the same verdict.
+
+* `tests/fixtures/octad/{write,read}/*.json` hold the fixtures, and
+  `tests/fixtures/octad/manifest.jsonl` records each verdict: accept, or reject with
+  the exact Idris `DecodeError` and a substring of the Rust error.
+* `scripts/check-octad-schema.sh` (CI: `proven-tests.yml`) builds the schema package
+  under `%default total` and `--total`. It refuses escape hatches and bodiless
+  signatures, then generates one Idris module per fixture whose only claim is the
+  recorded verdict. The type checker evaluates `decodeWrite` or `decodeRead` to judge
+  it. Each claim is also flipped, and the flipped module must be refused, so a pass
+  cannot be vacuous.
+* `rust-core/verisim-api/tests/octad_schema_fixtures.rs` (CI: `rust-ci.yml`) parses
+  the same files with the serde types. An accepted fixture must also round-trip: it
+  is parsed, serialised, and compared with the original (nulls removed, numbers
+  compared by value).
+
+Both decoders follow serde's order of judgement. Members are read in document order.
+An unknown key or a repeated key is refused when it is reached, before its value. A
+missing required field is reported after the whole object. `null` for an optional
+field means it is absent. Cross-field rules are judged last. To agree with Idris, the
+Rust side departs from plain `derive` in four places:
+
+* it accepts JSON objects only, never serde's positional arrays;
+* string maps refuse a repeated key, where serde's `HashMap` keeps the last silently;
+* `chora` accepts exactly `"unmapped"` or `{"mapped": {...}}`;
+* validated strings are judged when they are read.
+
+== Repository identity
+
+An octad that is about a repository carries `repo`:
+
+[source,json]
+----
+"repo": {"label": "panll",
+         "chora": {"mapped": {"uuid": "7c88fa4f-896d-8d24-8389-196be4697013",
+                              "source": "chora-registry"}}}
+"repo": {"label": "_pathroot", "chora": "unmapped"}
+----
+
+`chora` has exactly two cases, `Mapped uuid source` or `Unmapped`. No empty string,
+and no value derived from the name, can stand in for an id. The uuid must be in
+canonical 8-4-4-4-12 lowercase hex. Its version nibble is not judged, because the id
+is opaque, minted once by the registry and never re-derived (ruling U1). `source` is
+`chora-registry` (authoritative) or `repo-deed` (the repository's own
+`<repo>_chora.deed`, read only when the registry has no row). `label` is the
+repository name, kept for display; it is never an id. An octad that is not about a
+repository has no `repo` at all, which is different from `"unmapped"`.
+
+The server keeps `repo` in metadata keys under the reserved prefix `verisim:`.
+A writer may not set those keys, and a reader never sees them.
+
+== The write shape
+
+Every field is optional. The fields of the earlier `OctadRequest` keep their names
+and meanings, so every existing writer stays valid. Three fields are new:
+
+[cols="1,3"]
+|===
+|Field |Meaning
+
+|`id` |A key the writer chooses: 1-128 characters of `[A-Za-z0-9_-]`. If it is absent, the server mints one.
+|`repo` |The repository this octad is about (above).
+|`properties` |Semantic properties: a string map stored with the semantic modality.
+|`title`, `body` |The document. `body` without `title` is refused.
+|`embedding` |The vector (f32). The server refuses a length other than its configured dimension.
+|`types` |Semantic type IRIs.
+|`relationships` |Graph edges, `[predicate, target]`.
+|`tensor` |`{shape, data}`.
+|`provenance` |One event: `{event_type, actor, source?, description}`.
+|`spatial` |`{latitude, longitude, altitude?, geometry_type?, srid?, properties?}`.
+|`metadata` |User string map. No key may begin with `verisim:`.
+|===
+
+Every nested object refuses unknown fields. The earlier `OctadRequest` did not do this
+for `tensor`, `provenance` or `spatial`.
+
+== The read shape
+
+The read shape is the summary the list endpoint has always returned (`id`, `status`,
+the seven `has_*` flags, `version_count`, `provenance_chain_length`), followed by the
+stored content: `repo?`, `document? {title, body}`, `embedding?`,
+`semantic? {types, properties}`, `relationships?`, `tensor?`,
+`spatial? {latitude, longitude, altitude?, geometry_type, srid, properties}`, and
+`metadata`, which is always present. Each `has_*` flag is true exactly when that
+modality's content is present. For provenance, the flag is true when the chain is
+non-empty. In Idris this is an erased proof inside the record, so a lying flag cannot
+be represented. In Rust, `OctadRead::validate` checks it.
+
+== ECHIDNA's `OctadPayload` and the schema
+
+ECHIDNA (its `verisim_bridge` module, hyperpolymath/echidna at `85e65803`) sends an 8-modality
+`OctadPayload`. VeriSim refuses it with 422 `unknown field \`key\``, and so does the
+schema (fixture `write/reject-echidna-octad-payload.json`). The schema keeps
+VeriSim's flat field names, because every other writer (PanLL, the Elixir layer, the
+client SDKs) already uses them. ECHIDNA conforms by mapping its payload as follows.
+Nothing it sends is dropped.
+
+[cols="2,3"]
+|===
+|ECHIDNA field |Schema field
+
+|`key` (SHA-256 proof identity) |`id`
+|`semantic.proof_blob_b64` |`properties["echidna:proof_blob_b64"]`
+|`semantic.status`, `goal_type`, `prover`, `llm_model`, `advisory_only` |`properties["echidna:<name>"]` (booleans as `"true"`/`"false"`; `llm_model` omitted when absent), plus `types: ["echidna:ProofAttempt"]`
+|`semantic.axioms_used` |`properties["echidna:axioms_used"]`, a JCS JSON array text
+|`document.theorem_statement` |`title`
+|`document.searchable_text` |`body`
+|`document.goals_text`, `tactics_text`, `aspects` |`properties["echidna:<name>"]`, JCS JSON array text
+|`graph.depends_on` |`relationships`, one `["depends_on", key]` each
+|`graph.sub_goals` |`relationships`, one `["sub_goal", key]` each
+|`graph.cross_prover_id`, `cross_prover_identity_key`, `prover_id` |`properties["echidna:<name>"]`
+|`vector.goal_embedding` |`embedding`, sent only when non-empty (the server enforces its dimension)
+|`vector.model` |`properties["echidna:embedding_model"]`. `dimensions` is the length of `embedding` and is not sent.
+|`tensor.metrics` (named numbers) |`properties["echidna:metrics"]`, a JCS JSON object text. A named map is not a tensor, so the tensor modality stays empty.
+|`spatial.origin` (not a place) |`properties["echidna:origin"]`. The spatial modality stays empty.
+|`temporal.versions` |`properties["echidna:versions"]`, a JCS JSON array text. VeriSim's temporal modality is its own version history and is not written by clients.
+|`provenance.records` |`provenance`: one event per write, `{event_type: "created", actor: <prover>, source: "echidna", description}`. The full record chain goes in `properties["echidna:provenance_records"]` as a JCS JSON array text. VeriSim keeps its own hash chain.
+|===
+
+What this costs ECHIDNA: its structured lists and maps arrive as JSON text inside
+string properties, which VeriSim cannot query field by field. Fixture
+`write/accept-echidna-mapped.json` is a complete mapped payload. The ECHIDNA-side
+change, and its test against these fixtures, belongs in hyperpolymath/echidna.
+
+== Known limits
+
+* Embeddings are f32. A value that f32 cannot hold exactly (such as `0.1`) reads back
+  as its nearest f32.
+* The graph store deduplicates edges, and edge order is not kept, so `relationships`
+  reads back as a set.
+* Semantic properties written through this API read back exactly. A value written by
+  another path (a language-tagged string, a reference, a collection) reads back as
+  its lexical value.
+* JSON numbers beyond the f64 range are not judged the same on both sides; no fixture
+  uses one.
+* The fixtures are printable ASCII. The fixture generator refuses anything else
+  rather than escape it unfaithfully.
