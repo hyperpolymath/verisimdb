@@ -26,7 +26,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use verisim_api::scan_load::{load_scans, LoadOptions, Registry};
+use verisim_api::scan_load::{plan_scans, send_planned, LoadOptions, Registry};
 
 fn usage() -> ExitCode {
     eprintln!(
@@ -36,8 +36,9 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+// File input happens before the runtime starts (`plan_scans`); the runtime
+// only sends.
+fn main() -> ExitCode {
     let mut scans = None;
     let mut registry_dir = None;
     let mut deeds = None;
@@ -98,13 +99,25 @@ async fn main() -> ExitCode {
         deeds,
         source_prefix,
     };
-    let report = match load_scans(&client, &opts).await {
-        Ok(r) => r,
+    let planned = match plan_scans(&opts) {
+        Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("tokio runtime: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let report = runtime.block_on(send_planned(&client, &opts.server, planned));
+    drop(runtime);
 
     if let Some(path) = report_path {
         let mut text = String::new();
