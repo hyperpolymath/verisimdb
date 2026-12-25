@@ -219,9 +219,9 @@ where
     /// duplicate live inserts, updates/deletes of absent entities or version overflow.
     /// Returns `OctadError::ModalityError` for WAL reader or checkpoint failures.
     /// Reader and validation failures leave the registry unchanged; checkpoint
-    /// failures occur after its replacement. The WAL reader skips corrupt or
-    /// unreadable entries and ignores truncated tails rather than returning errors
-    /// for them; validation applies to the entries it yields.
+    /// failures occur after its replacement. A damaged WAL is such a failure; only
+    /// an unreadable end of the last segment is tolerated, because that is an
+    /// append the crash interrupted before it was acknowledged.
     pub async fn replay_wal(
         &self,
         wal_dir: impl AsRef<std::path::Path>,
@@ -275,7 +275,7 @@ where
         let mut committed_count = 0usize;
 
         for entry in reader
-            .replay_all()
+            .replay_verified()
             .map_err(|error| OctadError::ModalityError {
                 modality: "wal".to_string(),
                 message: format!("WAL replay failed: {error}"),

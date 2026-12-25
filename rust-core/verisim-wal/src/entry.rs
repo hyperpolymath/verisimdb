@@ -152,6 +152,12 @@ pub struct WalEntry {
 }
 
 impl WalEntry {
+    /// The value the `entry_length` field takes for this entry, computed
+    /// without truncation so an oversized entry can be refused before writing.
+    pub fn encoded_length(&self) -> u64 {
+        (4 + FIXED_FIELDS_SIZE + 4 + self.entity_id.len() + 4 + self.payload.len()) as u64
+    }
+
     /// Serialize this entry to the on-disk binary format.
     ///
     /// Returns the complete byte buffer including the length prefix and CRC.

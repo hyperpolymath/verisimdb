@@ -9,6 +9,15 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Fixed — the write-ahead log no longer loses acknowledged writes (2026-12-25)
+
+- *Writes after a crash*: a crash during an append left part of an entry at the end of the log, and everything written after the restart was put behind it, where the next recovery could not find it. The interrupted append is now cut off on open. Its bytes are kept beside the segment in a `.torn-<offset>` file.
+- *Damage is refused, not skipped*: recovery uses the new `WalReader::replay_verified`, which stops with the segment and offset when an entry in the middle of the log cannot be read. Before, the entries were dropped with a log line, and a damaged length field dropped the whole rest of the segment. A server whose log is already damaged this way now refuses to start and says where, instead of serving without the lost writes.
+- *Oversized entries* (over 64 MiB) are refused on append. They were accepted and then hid every later entry from recovery.
+- *Failed writes and fsyncs*: a partial write is undone. If it cannot be, or if an fsync fails, the writer accepts nothing more until it is reopened.
+- *Rotation*: a manual rotation right after an automatic one emptied the current segment. Segments are now named after their first entry, as documented, and never overwritten; the directory is synced when one is created.
+- *Pruning* kept the wrong segment when a checkpoint lay in the middle of one, deleting entries newer than the checkpoint.
+
 === Added — repository scans load as octads keyed by chora id (2026-12-24)
 
 - `verisim-load-scans` (a `verisim-api` binary) loads `verisimdb-data/scans/*.json`

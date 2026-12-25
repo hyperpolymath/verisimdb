@@ -12,12 +12,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use verisim_time::Timestamp;
 
-use crate::entry::{WalEntry, WalModality, WalOperation};
+use crate::entry::{WalEntry, WalModality, WalOperation, MAX_ENTRY_SIZE};
 use crate::error::{WalError, WalResult};
-use crate::segment::{list_segments, segment_path, SegmentInfo, DEFAULT_MAX_SEGMENT_SIZE};
+use crate::segment::{
+    list_segments, scan_segment, segment_name, segment_path, sync_dir, SegmentInfo,
+    DEFAULT_MAX_SEGMENT_SIZE,
+};
 
 // ---------------------------------------------------------------------------
 // SyncMode
@@ -73,13 +76,19 @@ pub struct WalWriter {
 
     /// Timestamp of the last fsync call (for `SyncMode::Periodic`).
     last_sync: Instant,
+
+    /// Set once a failed write or fsync left the file in an unknown state.
+    poisoned: Option<String>,
 }
 
 impl WalWriter {
     /// Open an existing WAL directory or initialize a new one.
     ///
     /// If the directory already contains segment files, the writer resumes
-    /// from the end of the last segment (highest sequence number). If the
+    /// from the end of the last segment (highest sequence number). An append
+    /// that a crash interrupted is cut off first (its bytes are kept beside the
+    /// segment, in a `.torn-` file): anything written after it would otherwise
+    /// be unreadable. If the
     /// directory is empty or does not exist, a fresh segment is created
     /// starting at sequence 1.
     ///
@@ -104,6 +113,9 @@ impl WalWriter {
         // Ensure the WAL directory exists.
         if !wal_dir.exists() {
             fs::create_dir_all(&wal_dir)?;
+            if let Some(parent) = wal_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_dir(parent)?;
+            }
             info!(dir = %wal_dir.display(), "Created WAL directory");
         }
 
@@ -114,7 +126,7 @@ impl WalWriter {
             // Fresh WAL: create the first segment.
             let start_seq = 0;
             let path = segment_path(&wal_dir, start_seq);
-            let file = File::create(&path)?;
+            let file = create_segment(&wal_dir, &path)?;
             let segment = SegmentInfo {
                 path,
                 start_sequence: start_seq,
@@ -124,8 +136,8 @@ impl WalWriter {
             (segment, file, 1u64)
         } else {
             // Resume from the last segment (safe: is_empty() checked above).
-            let last = segments.last().expect("segments is non-empty").clone();
-            let next_seq = Self::scan_last_sequence(&last)?;
+            let mut last = segments.last().expect("segments is non-empty").clone();
+            let next_seq = Self::recover_tail(&mut last)?;
             let file = OpenOptions::new().append(true).open(&last.path)?;
             info!(
                 segment = %last.path.display(),
@@ -143,6 +155,7 @@ impl WalWriter {
             max_segment_size,
             sync_mode,
             last_sync: Instant::now(),
+            poisoned: None,
         })
     }
 
@@ -150,12 +163,26 @@ impl WalWriter {
     ///
     /// The entry's `sequence` field is overwritten with the next sequence
     /// number assigned by the writer. Returns the assigned sequence number.
+    ///
+    /// # Errors
+    ///
+    /// An entry larger than `MAX_ENTRY_SIZE` is refused, because no reader
+    /// would accept it. If a write or fsync fails, the entry is not
+    /// acknowledged and the writer either undoes it or stops accepting entries.
     pub fn append(&mut self, mut entry: WalEntry) -> WalResult<u64> {
-        // Assign the next sequence number.
+        self.check_usable()?;
+
         let sequence = self.next_sequence;
         entry.sequence = sequence;
-        self.next_sequence += 1;
 
+        let length = entry.encoded_length();
+        if length > u64::from(MAX_ENTRY_SIZE) {
+            return Err(WalError::EntryTooLarge {
+                sequence,
+                length: u32::try_from(length).unwrap_or(u32::MAX),
+                max_length: MAX_ENTRY_SIZE,
+            });
+        }
         let bytes = entry.serialize();
 
         // Check if we need to rotate before writing.
@@ -163,8 +190,16 @@ impl WalWriter {
             self.rotate()?;
         }
 
-        self.current_file.write_all(&bytes)?;
+        if let Err(error) = self.current_file.write_all(&bytes) {
+            // Part of the entry may be on disk. Left there, it would hide every
+            // later entry from recovery.
+            if let Err(undo) = self.current_file.set_len(self.current_segment.file_size) {
+                self.poisoned = Some(format!("write failed ({error}), undo failed ({undo})"));
+            }
+            return Err(error.into());
+        }
         self.current_segment.file_size += bytes.len() as u64;
+        self.next_sequence += 1;
 
         // Handle sync according to the configured mode.
         self.maybe_sync()?;
@@ -177,7 +212,13 @@ impl WalWriter {
     /// Force an immediate `fsync` of the current segment file, regardless
     /// of the configured `SyncMode`.
     pub fn sync(&mut self) -> WalResult<()> {
-        self.current_file.sync_all()?;
+        self.check_usable()?;
+        // After a failed fsync the kernel may have dropped the dirty pages, so a
+        // later fsync that succeeds proves nothing about these entries.
+        if let Err(error) = self.current_file.sync_all() {
+            self.poisoned = Some(format!("fsync failed ({error})"));
+            return Err(error.into());
+        }
         self.last_sync = Instant::now();
         Ok(())
     }
@@ -212,14 +253,18 @@ impl WalWriter {
     /// Rotate to a new segment file.
     ///
     /// The current segment is fsynced and closed, and a new segment file is
-    /// created starting at the current `next_sequence` value.
+    /// created starting at the current `next_sequence` value. Does nothing if
+    /// the current segment already bears that name.
     pub fn rotate(&mut self) -> WalResult<()> {
         // Sync the current segment before closing.
         self.sync()?;
 
         let new_start = self.next_sequence;
         let new_path = segment_path(&self.wal_dir, new_start);
-        let new_file = File::create(&new_path)?;
+        if new_path == self.current_segment.path {
+            return Ok(());
+        }
+        let new_file = create_segment(&self.wal_dir, &new_path)?;
 
         info!(
             old_segment = %self.current_segment.path.display(),
@@ -261,13 +306,11 @@ impl WalWriter {
     fn maybe_sync(&mut self) -> WalResult<()> {
         match &self.sync_mode {
             SyncMode::Fsync => {
-                self.current_file.sync_all()?;
-                self.last_sync = Instant::now();
+                self.sync()?;
             }
             SyncMode::Periodic(interval) => {
                 if self.last_sync.elapsed() >= *interval {
-                    self.current_file.sync_all()?;
-                    self.last_sync = Instant::now();
+                    self.sync()?;
                 }
             }
             SyncMode::Async => {
@@ -277,62 +320,64 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Scan the last segment file to determine the next sequence number.
-    ///
-    /// Reads through all valid entries in the segment and returns the
-    /// sequence number one past the last valid entry. If the segment is
-    /// empty, returns `start_sequence + 1`.
-    fn scan_last_sequence(segment: &SegmentInfo) -> WalResult<u64> {
-        if segment.file_size == 0 {
-            return Ok(segment.start_sequence + 1);
+    /// Refuse to go on after a failure whose effect on the file is unknown.
+    fn check_usable(&self) -> WalResult<()> {
+        match &self.poisoned {
+            Some(reason) => Err(WalError::Poisoned(reason.clone())),
+            None => Ok(()),
         }
-
-        let data = fs::read(&segment.path)?;
-        let mut offset = 0usize;
-        let mut last_sequence = segment.start_sequence;
-
-        let segment_name = segment
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "<unknown>".to_string());
-
-        while offset + 4 <= data.len() {
-            let entry_length =
-                u32::from_le_bytes(data[offset..offset + 4].try_into().map_err(|_| {
-                    WalError::TruncatedEntry {
-                        segment: segment_name.clone(),
-                        offset: offset as u64,
-                    }
-                })?);
-
-            // Sanity check: the entry must fit within the remaining data.
-            if offset + 4 + entry_length as usize > data.len() {
-                // Truncated entry at end of file (crash during write).
-                break;
-            }
-
-            // Try to read just the sequence number from the inner content.
-            // Layout: [4 bytes crc][8 bytes sequence][...]
-            let inner_start = offset + 4 + 4; // skip entry_length + crc
-            if inner_start + 8 <= data.len() {
-                let seq =
-                    u64::from_le_bytes(data[inner_start..inner_start + 8].try_into().map_err(
-                        |_| WalError::TruncatedEntry {
-                            segment: segment_name.clone(),
-                            offset: inner_start as u64,
-                        },
-                    )?);
-                if seq >= last_sequence {
-                    last_sequence = seq;
-                }
-            }
-
-            offset += 4 + entry_length as usize;
-        }
-
-        Ok(last_sequence + 1)
     }
+
+    /// Cut an interrupted append off the last segment and return the next
+    /// sequence number.
+    ///
+    /// Entries appended after unreadable bytes cannot be found by recovery, so
+    /// the segment must end on an entry boundary before it is written again.
+    /// Damage that is followed by readable entries is left as it is: it is not
+    /// a torn tail, and [`WalReader::replay_verified`](crate::WalReader) reports it.
+    fn recover_tail(segment: &mut SegmentInfo) -> WalResult<u64> {
+        let data = fs::read(&segment.path)?;
+        let scan = scan_segment(&data);
+
+        if let Some(reason) = scan.tail {
+            let kept = scan.valid_len;
+            let mut aside = segment.path.clone().into_os_string();
+            aside.push(format!(".torn-{kept}"));
+            let aside = PathBuf::from(aside);
+            let mut copy = OpenOptions::new().create(true).append(true).open(&aside)?;
+            copy.write_all(&data[kept..])?;
+            copy.sync_all()?;
+            if let Some(dir) = segment.path.parent() {
+                sync_dir(dir)?;
+            }
+
+            let file = OpenOptions::new().write(true).open(&segment.path)?;
+            file.set_len(kept as u64)?;
+            file.sync_all()?;
+            segment.file_size = kept as u64;
+            warn!(
+                segment = %segment_name(&segment.path),
+                offset = kept,
+                bytes = data.len() - kept,
+                saved_as = %aside.display(),
+                reason,
+                "Cut an interrupted append off the WAL"
+            );
+        }
+
+        let after_last = scan.entries.iter().map(|e| e.sequence + 1).max();
+        Ok(after_last.unwrap_or(0).max(segment.start_sequence).max(1))
+    }
+}
+
+/// Create a segment file that must not exist yet, and make its name durable.
+fn create_segment(wal_dir: &Path, path: &Path) -> WalResult<File> {
+    let file = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .open(path)?;
+    sync_dir(wal_dir)?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -446,6 +491,40 @@ mod tests {
         for _ in 0..5 {
             writer.append(test_entry(WalModality::Temporal)).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_entry_is_accepted_after_a_failed_fsync() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::open(dir.path(), SyncMode::Fsync).unwrap();
+        let good = std::mem::replace(
+            &mut writer.current_file,
+            // Accepts writes but not fsync.
+            OpenOptions::new().write(true).open("/dev/null").unwrap(),
+        );
+        assert!(writer.append(test_entry(WalModality::Graph)).is_err());
+
+        writer.current_file = good;
+        assert!(matches!(
+            writer.append(test_entry(WalModality::Graph)),
+            Err(WalError::Poisoned(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_write_that_cannot_be_undone_stops_the_writer() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::open(dir.path(), SyncMode::Fsync).unwrap();
+        let path = writer.current_segment.path.clone();
+        let good = std::mem::replace(&mut writer.current_file, File::open(path).unwrap());
+        assert!(writer.append(test_entry(WalModality::Graph)).is_err());
+
+        writer.current_file = good;
+        assert!(matches!(
+            writer.append(test_entry(WalModality::Graph)),
+            Err(WalError::Poisoned(_))
+        ));
     }
 
     #[test]
