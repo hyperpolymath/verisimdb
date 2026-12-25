@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: MPL-2.0
+# SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 # Exact-finding exemptions for gitleaks (one fingerprint per line:
 # commit:path:rule:line). Each must be a value that is provably not a
 # credential; never add a path or rule wildcard here.
