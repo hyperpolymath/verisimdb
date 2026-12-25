@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MPL-2.0
+# Exact-finding exemptions for gitleaks (one fingerprint per line:
+# commit:path:rule:line). Each must be a value that is provably not a
+# credential; never add a path or rule wildcard here.
+#
+# tests/fixtures/octad/write/reject-echidna-octad-payload.json, as squashed
+# into main by #387: the octad "key" was the hand-made test vector
+# 3f1a9c0e5b7d2468 followed by "ace013579bdf2468" three times. A later commit
+# replaced it with a zero-padded id, but the value stays in history, where the
+# history scan matches generic-api-key.
+d90c8612a2fda6a0213966b9cfda367e7f4064d3:tests/fixtures/octad/write/reject-echidna-octad-payload.json:generic-api-key:1
