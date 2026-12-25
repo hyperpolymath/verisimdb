@@ -9,6 +9,12 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Fixed — a refused write no longer stops the store from restarting (2026-12-25)
+
+- *Input is checked before it is logged*: a vector of the wrong dimension or with an infinite component, a tensor whose data does not fit its shape, impossible coordinates and semantic constraint violations are refused before anything is written. They used to leave an operation in the log without a commit, sometimes with part of the entity written, and the next start refused the whole log.
+- *One write at a time per entity*: concurrent updates of one octad interleaved in the log, with the same result.
+- *A write is acknowledged only when its commit is in the log*; a failure to log it was ignored. Failures while deleting are reported too.
+
 === Fixed — the write-ahead log no longer loses acknowledged writes (2026-12-25)
 
 - *Writes after a crash*: a crash during an append left part of an entry at the end of the log, and everything written after the restart was put behind it, where the next recovery could not find it. The interrupted append is now cut off on open. Its bytes are kept beside the segment in a `.torn-<offset>` file.
