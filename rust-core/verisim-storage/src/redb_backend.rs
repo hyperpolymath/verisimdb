@@ -20,7 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Database, DatabaseError, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition, TableError,
+};
 use tracing::debug;
 
 use crate::backend::StorageBackend;
@@ -31,6 +34,32 @@ use crate::error::StorageError;
 /// Keys and values are byte slices, matching the `StorageBackend` trait's
 /// opaque byte interface.
 const MAIN_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("main");
+
+/// The main table, opened for reading.
+type MainTable = ReadOnlyTable<&'static [u8], &'static [u8]>;
+
+/// Open or create a database, verifying the checksum of everything in it.
+///
+/// redb trusts a file by default: damaged data is returned as if it were sound,
+/// and a table whose name is damaged seems never to have been written. A damaged
+/// file is refused here without being written to. After a crash redb falls back
+/// to the last commit that is whole, as it does without this check.
+fn open_checked(path: &Path) -> Result<Database, DatabaseError> {
+    Database::builder()
+        .set_check_integrity_on_open(true)
+        .create(path)
+}
+
+/// Open the main table, or return `None` if nothing has been written yet.
+///
+/// Any other failure is an error: read as "no data", it would hide the data.
+fn open_main(txn: &ReadTransaction) -> Result<Option<MainTable>, StorageError> {
+    match txn.open_table(MAIN_TABLE) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(StorageError::CorruptedData(format!("open table: {e}"))),
+    }
+}
 
 /// A persistent storage backend powered by redb.
 ///
@@ -73,7 +102,7 @@ impl RedbBackend {
             std::fs::create_dir_all(parent).map_err(StorageError::Io)?;
         }
 
-        let db = Database::create(&path).map_err(|e| match e {
+        let db = open_checked(&path).map_err(|e| match e {
             // redb checks the format before it writes anything.
             DatabaseError::UpgradeRequired(found) => StorageError::BackendUnavailable(format!(
                 "{} was written by an older version, in redb file format {found}, which this \
@@ -81,11 +110,25 @@ impl RedbBackend {
                  that wrote it",
                 path.display()
             )),
+            DatabaseError::Storage(redb::StorageError::Corrupted(what)) => {
+                StorageError::CorruptedData(format!(
+                    "{} is damaged and was not opened: {what}",
+                    path.display()
+                ))
+            }
             e => StorageError::BackendUnavailable(format!(
                 "failed to open redb at {}: {e}",
                 path.display()
             )),
         })?;
+
+        // Find an unusable table now, not at the first read.
+        let txn = db
+            .begin_read()
+            .map_err(|e| StorageError::BackendUnavailable(format!("read txn: {e}")))?;
+        open_main(&txn)
+            .map_err(|e| StorageError::CorruptedData(format!("{}: {e}", path.display())))?;
+        drop(txn);
 
         debug!(path = %path.display(), "opened redb backend");
 
@@ -139,10 +182,8 @@ impl StorageBackend for RedbBackend {
                 .begin_read()
                 .map_err(|e| StorageError::BackendUnavailable(format!("read txn: {e}")))?;
 
-            let table = match txn.open_table(MAIN_TABLE) {
-                Ok(t) => t,
-                // Table doesn't exist yet — no data has been written
-                Err(_) => return Ok(None),
+            let Some(table) = open_main(&txn)? else {
+                return Ok(None);
             };
 
             // Bound to a name because the guard borrows `table`, and a temporary
@@ -225,9 +266,8 @@ impl StorageBackend for RedbBackend {
             let txn = db
                 .begin_read()
                 .map_err(|e| StorageError::BackendUnavailable(format!("read txn: {e}")))?;
-            let table = match txn.open_table(MAIN_TABLE) {
-                Ok(t) => t,
-                Err(_) => return Ok(Vec::new()), // Table doesn't exist yet
+            let Some(table) = open_main(&txn)? else {
+                return Ok(Vec::new());
             };
 
             let mut results = Vec::new();
@@ -267,9 +307,8 @@ impl StorageBackend for RedbBackend {
             let txn = db
                 .begin_read()
                 .map_err(|e| StorageError::BackendUnavailable(format!("read txn: {e}")))?;
-            let table = match txn.open_table(MAIN_TABLE) {
-                Ok(t) => t,
-                Err(_) => return Ok(owned_keys.iter().map(|_| None).collect()),
+            let Some(table) = open_main(&txn)? else {
+                return Ok(owned_keys.iter().map(|_| None).collect());
             };
 
             let mut results = Vec::with_capacity(owned_keys.len());
