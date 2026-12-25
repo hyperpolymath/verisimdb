@@ -9,6 +9,11 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Fixed — the server that keeps its data builds again (2026-12-25)
+
+- *The `persistent` feature compiles with redb 5.* It had not since the upgrade on 2026-12-04, so the only server that keeps its data across a restart could not be built from `main`. The pull request checks now lint and test it.
+- *Data directories written with redb 3.1 or 4.x open as they are*, also after a crash. A store file in the older format 2 (redb 2.x) is refused at start: the message names the file, and the file is not changed.
+
 === Added — repository scans load as octads keyed by chora id (2026-12-24)
 
 - `verisim-load-scans` (a `verisim-api` binary) loads `verisimdb-data/scans/*.json`

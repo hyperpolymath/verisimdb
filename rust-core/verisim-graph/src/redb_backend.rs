@@ -32,8 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, ReadableDatabase, TableDefinition};
-use serde_json;
+use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::{GraphEdge, GraphError, GraphNode, GraphObject, GraphStore};
 
@@ -90,8 +89,16 @@ impl RedbGraphStore {
                 .map_err(|e| GraphError::StoreError(format!("create dirs: {e}")))?;
         }
 
-        let db = Database::create(&path)
-            .map_err(|e| GraphError::StoreError(format!("open redb: {e}")))?;
+        let db = Database::create(&path).map_err(|e| match e {
+            // redb checks the format before it writes anything.
+            DatabaseError::UpgradeRequired(found) => GraphError::StoreError(format!(
+                "{} was written by an older version, in redb file format {found}, which this \
+                 version cannot read. The file has not been changed: open it with the version \
+                 that wrote it",
+                path.display()
+            )),
+            e => GraphError::StoreError(format!("open redb at {}: {e}", path.display())),
+        })?;
 
         Ok(Self {
             db: Arc::new(db),
@@ -298,11 +305,13 @@ impl GraphStore for RedbGraphStore {
                 Err(_) => return Ok(false),
             };
 
-            match table.get(tkey.as_slice()) {
-                Ok(Some(_)) => Ok(true),
-                Ok(None) => Ok(false),
-                Err(e) => Err(GraphError::StoreError(format!("exists check: {e}"))),
-            }
+            // Bound to a name because the guard borrows `table`, and a temporary
+            // in the final expression would outlive it.
+            let found = match table.get(tkey.as_slice()) {
+                Ok(value) => value.is_some(),
+                Err(e) => return Err(GraphError::StoreError(format!("exists check: {e}"))),
+            };
+            Ok(found)
         })
         .await
         .map_err(|e| GraphError::StoreError(format!("task join: {e}")))?

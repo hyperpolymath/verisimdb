@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, ReadableDatabase, TableDefinition};
+use redb::{Database, DatabaseError, ReadableDatabase, ReadableTable, TableDefinition};
 use tracing::debug;
 
 use crate::backend::StorageBackend;
@@ -73,12 +73,18 @@ impl RedbBackend {
             std::fs::create_dir_all(parent).map_err(StorageError::Io)?;
         }
 
-        let db = Database::create(&path).map_err(|e| {
-            StorageError::BackendUnavailable(format!(
-                "failed to open redb at {}: {}",
-                path.display(),
-                e
-            ))
+        let db = Database::create(&path).map_err(|e| match e {
+            // redb checks the format before it writes anything.
+            DatabaseError::UpgradeRequired(found) => StorageError::BackendUnavailable(format!(
+                "{} was written by an older version, in redb file format {found}, which this \
+                 version cannot read. The file has not been changed: open it with the version \
+                 that wrote it",
+                path.display()
+            )),
+            e => StorageError::BackendUnavailable(format!(
+                "failed to open redb at {}: {e}",
+                path.display()
+            )),
         })?;
 
         debug!(path = %path.display(), "opened redb backend");
@@ -139,11 +145,13 @@ impl StorageBackend for RedbBackend {
                 Err(_) => return Ok(None),
             };
 
-            match table.get(key.as_slice()) {
-                Ok(Some(value)) => Ok(Some(value.value().to_vec())),
-                Ok(None) => Ok(None),
-                Err(e) => Err(StorageError::CorruptedData(format!("get: {e}"))),
-            }
+            // Bound to a name because the guard borrows `table`, and a temporary
+            // in the final expression would outlive it.
+            let value = match table.get(key.as_slice()) {
+                Ok(value) => value.map(|v| v.value().to_vec()),
+                Err(e) => return Err(StorageError::CorruptedData(format!("get: {e}"))),
+            };
+            Ok(value)
         })
         .await
         .map_err(|e| StorageError::BackendUnavailable(format!("task join: {e}")))?
