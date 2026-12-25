@@ -9,6 +9,12 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Fixed — a damaged store file is refused, not read as empty or wrong (2026-12-25)
+
+- *The persistent server verifies its seven redb files when it starts*, and refuses one that is damaged. The message names the file, and the file is not written to. Before, the server started on it: a damaged table name read as "no data yet", and damaged contents were returned as if they were sound.
+- *A table that cannot be opened is an error*, both at start and on every read. Only a table that was never written counts as empty.
+- *Starting takes longer on large files*, because the check reads each of them once.
+
 === Fixed — the server that keeps its data builds again (2026-12-25)
 
 - *The `persistent` feature compiles with redb 5.* It had not since the upgrade on 2026-12-04, so the only server that keeps its data across a restart could not be built from `main`. The pull request checks now lint and test it.
