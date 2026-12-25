@@ -9,6 +9,11 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Fixed — text search and restarts follow updates and deletions (2026-12-25)
+
+- *Updating or deleting a document now removes the old text.* Identifiers were indexed word by word, so removing a document by its whole identifier matched nothing: the old text stayed searchable, each update stored one more copy, and after a restart `get` could return an old one. Deleting `report` removed `report-2024` from the search instead. Identifiers are now indexed whole.
+- *Existing persistent indexes are not converted.* They keep their schema and work correctly from now on. Copies that an earlier version left behind stay until the document is written again; the server logs the identifiers concerned at start, because the index does not say which copy is the newest.
+
 === Fixed — a refused write no longer stops the store from restarting (2026-12-25)
 
 - *Input is checked before it is logged*: a vector of the wrong dimension or with an infinite component, a tensor whose data does not fit its shape, impossible coordinates and semantic constraint violations are refused before anything is written. They used to leave an operation in the log without a commit, sometimes with part of the entity written, and the next start refused the whole log.

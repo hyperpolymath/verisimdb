@@ -12,10 +12,12 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
-use tantivy::schema::{Field, Schema, Value, STORED, TEXT};
+use tantivy::query::{AllQuery, PhraseQuery, QueryParser};
+use tantivy::schema::{Field, FieldType, Schema, Value, STORED, STRING, TEXT};
 use tantivy::snippet::SnippetGenerator;
-use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument};
+use tantivy::{
+    Index, IndexReader, IndexSettings, IndexWriter, ReloadPolicy, TantivyDocument, Term,
+};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -132,25 +134,45 @@ pub trait DocumentStore: Send + Sync {
 /// Schema fields for Tantivy
 struct DocumentSchema {
     id: Field,
+    /// Whether identifiers are indexed whole. Indexes created before 2026-12-25
+    /// split them into words; they keep their schema, and
+    /// `TantivyDocumentStore::remove_from_index` allows for it.
+    exact_id: bool,
     title: Field,
     body: Field,
-    schema: Schema,
 }
 
 impl DocumentSchema {
-    fn new() -> Self {
-        let mut schema_builder = Schema::builder();
-        let id = schema_builder.add_text_field("id", TEXT | STORED);
-        let title = schema_builder.add_text_field("title", TEXT | STORED);
-        let body = schema_builder.add_text_field("body", TEXT | STORED);
-        let schema = schema_builder.build();
+    /// The schema given to a new index.
+    fn create() -> Schema {
+        let mut builder = Schema::builder();
+        builder.add_text_field("id", STRING | STORED);
+        builder.add_text_field("title", TEXT | STORED);
+        builder.add_text_field("body", TEXT | STORED);
+        builder.build()
+    }
 
-        Self {
+    /// Find the fields in the schema the index was created with.
+    fn of(index: &Index) -> Result<Self, DocumentError> {
+        let schema = index.schema();
+        let field = |name| {
+            schema
+                .get_field(name)
+                .map_err(|e| DocumentError::SchemaError(e.to_string()))
+        };
+        let id = field("id")?;
+        let exact_id = match schema.get_field_entry(id).field_type() {
+            FieldType::Str(options) => options
+                .get_indexing_options()
+                .is_some_and(|indexing| indexing.tokenizer() == "raw"),
+            _ => return Err(DocumentError::SchemaError("id is not a text field".into())),
+        };
+        Ok(Self {
             id,
-            title,
-            body,
-            schema,
-        }
+            exact_id,
+            title: field("title")?,
+            body: field("body")?,
+        })
     }
 }
 
@@ -166,8 +188,8 @@ pub struct TantivyDocumentStore {
 impl TantivyDocumentStore {
     /// Create an in-memory store
     pub fn in_memory() -> Result<Self, DocumentError> {
-        let schema = DocumentSchema::new();
-        let index = Index::create_in_ram(schema.schema.clone());
+        let index = Index::create_in_ram(DocumentSchema::create());
+        let schema = DocumentSchema::of(&index)?;
         let writer = index.writer(50_000_000)?;
         let reader = index
             .reader_builder()
@@ -188,11 +210,17 @@ impl TantivyDocumentStore {
     /// On open, all existing documents are scanned from the Tantivy index into
     /// the in-memory HashMap so that `get()` returns documents that were indexed
     /// in previous sessions.
+    ///
+    /// An index created by an earlier version is used as it is, not converted.
     pub fn persistent(path: impl AsRef<Path>) -> Result<Self, DocumentError> {
-        let schema = DocumentSchema::new();
         std::fs::create_dir_all(path.as_ref())?;
         let dir = tantivy::directory::MmapDirectory::open(path)?;
-        let index = Index::open_or_create(dir, schema.schema.clone())?;
+        let index = if Index::exists(&dir).map_err(tantivy::TantivyError::from)? {
+            Index::open(dir)?
+        } else {
+            Index::create(dir, DocumentSchema::create(), IndexSettings::default())?
+        };
+        let schema = DocumentSchema::of(&index)?;
         let writer = index.writer(50_000_000)?;
         let reader = index
             .reader_builder()
@@ -202,6 +230,7 @@ impl TantivyDocumentStore {
         // Reload all stored documents from the Tantivy index into the in-memory
         // cache so that get() works after restart.
         let mut documents = HashMap::new();
+        let mut repeated = Vec::new();
         let searcher = reader.searcher();
         for segment_reader in searcher.segment_readers() {
             let store_reader = segment_reader
@@ -224,11 +253,21 @@ impl TantivyDocumentStore {
                     let body_val = extract(schema.body);
 
                     if !id_val.is_empty() {
-                        documents
-                            .insert(id_val.clone(), Document::new(id_val, title_val, body_val));
+                        let document = Document::new(id_val.clone(), title_val, body_val);
+                        if documents.insert(id_val.clone(), document).is_some() {
+                            repeated.push(id_val);
+                        }
                     }
                 }
             }
+        }
+
+        if !repeated.is_empty() {
+            tracing::error!(
+                ids = ?repeated,
+                "An earlier version stored these documents more than once, and which text is the \
+                 newest cannot be told from the index. Write each of them again to correct it"
+            );
         }
 
         tracing::info!(
@@ -244,30 +283,80 @@ impl TantivyDocumentStore {
             documents: Arc::new(RwLock::new(documents)),
         })
     }
+
+    /// Remove one document from the index and leave every other one searchable.
+    fn remove_from_index(
+        &self,
+        writer: &IndexWriter,
+        documents: &HashMap<String, Document>,
+        id: &str,
+    ) -> Result<(), DocumentError> {
+        if self.schema.exact_id {
+            writer.delete_term(Term::from_field_text(self.schema.id, id));
+            return Ok(());
+        }
+        if !documents.contains_key(id) {
+            return Ok(());
+        }
+
+        // The words of this identifier can occur in another one ("report" in
+        // "report-2024"), so put back what the query removes besides.
+        let words = self.id_words(id)?;
+        let mut terms: Vec<Term> = words
+            .iter()
+            .map(|word| Term::from_field_text(self.schema.id, word))
+            .collect();
+        match terms.len() {
+            // No words, as when the identifier is a single one of over 40
+            // characters: the index cannot address it, so remove everything and
+            // put the rest back.
+            0 => {
+                writer.delete_query(Box::new(AllQuery))?;
+            }
+            1 => {
+                writer.delete_term(terms.remove(0));
+            }
+            _ => {
+                writer.delete_query(Box::new(PhraseQuery::new(terms)))?;
+            }
+        }
+        for other in documents.values().filter(|other| other.id != id) {
+            let other_words = self.id_words(&other.id)?;
+            if words.is_empty() || other_words.windows(words.len()).any(|w| w == words) {
+                writer.add_document(self.indexed_form(other))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The words an index of an earlier version splits an identifier into.
+    fn id_words(&self, id: &str) -> Result<Vec<String>, DocumentError> {
+        let mut analyzer = self.index.tokenizer_for_field(self.schema.id)?;
+        let mut stream = analyzer.token_stream(id);
+        let mut words = Vec::new();
+        while stream.advance() {
+            words.push(stream.token().text.clone());
+        }
+        Ok(words)
+    }
+
+    fn indexed_form(&self, doc: &Document) -> TantivyDocument {
+        let mut indexed = TantivyDocument::default();
+        indexed.add_text(self.schema.id, &doc.id);
+        indexed.add_text(self.schema.title, &doc.title);
+        indexed.add_text(self.schema.body, &doc.body);
+        indexed
+    }
 }
 
 #[async_trait]
 impl DocumentStore for TantivyDocumentStore {
     async fn index(&self, doc: &Document) -> Result<(), DocumentError> {
-        let mut tantivy_doc = TantivyDocument::default();
-        tantivy_doc.add_text(self.schema.id, &doc.id);
-        tantivy_doc.add_text(self.schema.title, &doc.title);
-        tantivy_doc.add_text(self.schema.body, &doc.body);
-
-        // Delete existing document with same ID
-        let term = tantivy::Term::from_field_text(self.schema.id, &doc.id);
-        {
-            let writer = self.writer.write().await;
-            writer.delete_term(term);
-            writer.add_document(tantivy_doc)?;
-        }
-
-        // Store original document
-        self.documents
-            .write()
-            .await
-            .insert(doc.id.clone(), doc.clone());
-
+        let writer = self.writer.write().await;
+        let mut documents = self.documents.write().await;
+        self.remove_from_index(&writer, &documents, &doc.id)?;
+        writer.add_document(self.indexed_form(doc))?;
+        documents.insert(doc.id.clone(), doc.clone());
         Ok(())
     }
 
@@ -325,9 +414,10 @@ impl DocumentStore for TantivyDocumentStore {
     }
 
     async fn delete(&self, id: &str) -> Result<(), DocumentError> {
-        let term = tantivy::Term::from_field_text(self.schema.id, id);
-        self.writer.write().await.delete_term(term);
-        self.documents.write().await.remove(id);
+        let writer = self.writer.write().await;
+        let mut documents = self.documents.write().await;
+        self.remove_from_index(&writer, &documents, id)?;
+        documents.remove(id);
         Ok(())
     }
 
@@ -360,6 +450,118 @@ mod tests {
         let results = store.search("Rust", 10).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "d1");
+    }
+
+    async fn found(store: &TantivyDocumentStore, query: &str) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .search(query, 10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    const UUID: &str = "550e8400-e29b-81d4-a716-446655440000";
+
+    async fn write(store: &TantivyDocumentStore, id: &str, body: &str) {
+        store.index(&Document::new(id, "t", body)).await.unwrap();
+        store.commit().await.unwrap();
+    }
+
+    /// The schema of every index created before 2026-12-25.
+    fn create_earlier_index(dir: &Path) {
+        let mut builder = Schema::builder();
+        for name in ["id", "title", "body"] {
+            builder.add_text_field(name, TEXT | STORED);
+        }
+        drop(Index::create_in_dir(dir, builder.build()).unwrap());
+    }
+
+    async fn check_replacing(store: &TantivyDocumentStore) {
+        write(store, UUID, "oldtext").await;
+        write(store, UUID, "newtext").await;
+        assert_eq!(found(store, "newtext").await, [UUID]);
+        assert!(found(store, "oldtext").await.is_empty(), "old text found");
+    }
+
+    async fn check_deleting(store: &TantivyDocumentStore) {
+        write(store, UUID, "gonetext").await;
+        store.delete(UUID).await.unwrap();
+        store.commit().await.unwrap();
+        assert!(
+            found(store, "gonetext").await.is_empty(),
+            "deleted but found"
+        );
+    }
+
+    /// "report" is one of the words of the other two identifiers.
+    async fn check_neighbours(store: &TantivyDocumentStore) {
+        write(store, "report-2024", "alpha").await;
+        write(store, "annual report", "beta").await;
+        write(store, "report", "gamma").await;
+        store.delete("report").await.unwrap();
+        store.commit().await.unwrap();
+        assert!(found(store, "gamma").await.is_empty(), "deleted but found");
+        assert_eq!(found(store, "alpha").await, ["report-2024"]);
+        assert_eq!(found(store, "beta").await, ["annual report"]);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_text_is_no_longer_found() {
+        check_replacing(&TantivyDocumentStore::in_memory().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn a_deleted_document_is_no_longer_found() {
+        check_deleting(&TantivyDocumentStore::in_memory().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn deleting_a_document_leaves_those_with_a_similar_id() {
+        check_neighbours(&TantivyDocumentStore::in_memory().unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn an_index_of_an_earlier_version_is_corrected_as_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        create_earlier_index(dir.path());
+        {
+            let store = TantivyDocumentStore::persistent(dir.path()).unwrap();
+            check_replacing(&store).await;
+            check_neighbours(&store).await;
+            // The earlier schema drops words of over 40 characters.
+            let digest = "a1".repeat(32);
+            write(&store, &digest, "first").await;
+            write(&store, &digest, "second").await;
+            assert!(found(&store, "first").await.is_empty(), "old text found");
+            assert_eq!(found(&store, "second").await, [digest]);
+            assert_eq!(found(&store, "newtext").await, [UUID]);
+        }
+        let store = TantivyDocumentStore::persistent(dir.path()).unwrap();
+        assert_eq!(store.get(UUID).await.unwrap().unwrap().body, "newtext");
+        assert!(store.get("report").await.unwrap().is_none());
+        assert!(store.get("report-2024").await.unwrap().is_some());
+        check_deleting(&store).await;
+    }
+
+    #[tokio::test]
+    async fn updates_and_deletions_survive_many_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..5 {
+            let store = TantivyDocumentStore::persistent(dir.path()).unwrap();
+            if round > 0 {
+                let kept = store.get(UUID).await.unwrap().unwrap();
+                assert_eq!(kept.body, format!("round{}", round - 1));
+                assert!(store.get("b").await.unwrap().is_none(), "deleted but back");
+            }
+            write(&store, UUID, &format!("round{round}")).await;
+            write(&store, "b", "temporary").await;
+            store.delete("b").await.unwrap();
+            store.commit().await.unwrap();
+        }
     }
 
     #[tokio::test]
