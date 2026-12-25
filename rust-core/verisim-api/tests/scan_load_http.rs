@@ -20,9 +20,12 @@ use verisim_api::{build_router, mount_with_prefix, ApiConfig, AppState};
 const PANLL: &str = "7c88fa4f-896d-8d24-8389-196be4697013";
 const SOLO: &str = "0b6f8a52-3c1e-8d2a-9f60-1a2b3c4d5e6f";
 
-async fn start() -> String {
+async fn start(data: &Path) -> String {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let config = ApiConfig::default();
+    let config = ApiConfig {
+        persistence_dir: Some(data.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let prefix = config.version_prefix.clone();
     let state = AppState::new_async(config).await.expect("state");
     let app = mount_with_prefix(build_router(state), &prefix);
@@ -53,8 +56,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[tokio::test]
 async fn scans_load_keyed_by_chora_id_and_read_back() {
-    let server = start().await;
     let dir = temp_dir("main");
+    let server = start(&dir.join("data")).await;
     let scans = dir.join("scans");
     let deeds = dir.join("deeds");
     let panll = json!({
