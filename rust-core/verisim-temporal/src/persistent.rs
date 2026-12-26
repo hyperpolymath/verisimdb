@@ -23,7 +23,7 @@ use verisim_storage::redb_backend::RedbBackend;
 use verisim_storage::typed::TypedStore;
 use verisim_time::Timestamp;
 
-use crate::{TemporalError, TemporalStore, TimeRange, Version};
+use crate::{TemporalError, TemporalStore, TimeRange, Version, VersionHistory};
 
 /// Persistent version store: redb for durability, in-memory BTreeMap cache for
 /// fast reads and range queries.
@@ -37,7 +37,7 @@ pub struct RedbVersionStore<T: Serialize + DeserializeOwned + Clone + Send + Syn
     /// Typed store for version histories, keyed by entity_id.
     store: TypedStore<RedbBackend>,
     /// In-memory cache of all version histories.
-    versions: Arc<RwLock<HashMap<String, BTreeMap<u64, Version<T>>>>>,
+    versions: Arc<RwLock<VersionHistory<T>>>,
     /// Phantom data for the generic parameter.
     _marker: PhantomData<T>,
 }

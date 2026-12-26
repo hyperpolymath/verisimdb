@@ -71,3 +71,5 @@ persistent = [
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile = "3.14"
+redb.workspace = true

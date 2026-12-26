@@ -2521,22 +2521,14 @@ mod tests {
     use tower::ServiceExt;
 
     async fn create_test_state() -> AppState {
+        // With the `persistent` feature each state needs its own directory: the
+        // stores in it can be opened only once at a time.
+        let dir = tempfile::tempdir().unwrap();
         let config = ApiConfig {
             vector_dimension: 3,
+            persistence_dir: Some(dir.keep().to_string_lossy().into_owned()),
             ..Default::default()
         };
-
-        // When the `persistent` feature is enabled, each test gets a unique temp directory
-        // to avoid redb lock contention between parallel tests.
-        #[cfg(feature = "persistent")]
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp =
-                std::env::temp_dir().join(format!("verisimdb-test-{}-{}", std::process::id(), id,));
-            config.persistence_dir = Some(tmp.to_string_lossy().into_owned());
-        }
 
         AppState::new_async(config).await.unwrap()
     }

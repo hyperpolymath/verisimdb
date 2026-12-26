@@ -20,8 +20,8 @@
 //! No id is ever derived or invented here: a deed that carries a `#u8`
 //! name literal instead of a minted `#uuid` stays unmapped, and says so.
 //!
-//! This module only builds writes and resolutions; `src/bin/verisim-load-scans.rs`
-//! sends them to a running server.
+//! [`plan_scans`] does all the file input (synchronously); [`send_planned`]
+//! only talks to the server.  `src/bin/verisim-load-scans.rs` runs both.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -535,18 +535,24 @@ impl LoadReport {
     }
 }
 
-/// Load every `*.json` in `opts.scans` into the server at `opts.server`.
+/// One scan file, read and resolved, ready to send.
+#[derive(Debug, Clone)]
+pub struct PlannedScan {
+    /// The row as it will be reported.  `status` is `failed` until sent,
+    /// or already final (`skipped`, or `failed` with the reason).
+    pub row: LoadedRow,
+    /// The key and JSON body to send, when there is one to send.
+    pub write: Option<(Option<OctadKey>, String)>,
+}
+
+/// Read and resolve every `*.json` in `opts.scans`, without touching the
+/// server.  This is all the file input the loader does; it is synchronous
+/// on purpose, and [`send_planned`] only does network I/O.
 ///
-/// A key the server already holds is updated in place (`PUT`), so loading
-/// the same scans twice leaves one octad per repository.  When two scans
-/// resolve to one chora id (one repository scanned under two names), only
-/// the [`identity_winners`] scan is loaded and the other is `skipped`.  A file that is
-/// not a JSON object, or that the server refuses, is reported as failed and
-/// loading continues.
-pub async fn load_scans(
-    client: &reqwest::Client,
-    opts: &LoadOptions,
-) -> Result<LoadReport, String> {
+/// When two scans resolve to one chora id (one repository scanned under two
+/// names), only the [`identity_winners`] scan is planned and the other is
+/// `skipped`.  A file that is not a JSON object is planned as failed.
+pub fn plan_scans(opts: &LoadOptions) -> Result<Vec<PlannedScan>, String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(&opts.scans)
         .map_err(|e| format!("{}: {e}", opts.scans.display()))?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
@@ -559,7 +565,7 @@ pub async fn load_scans(
         .map(|path| {
             let label = path
                 .file_stem()
-                .and_then(|s| s.to_str())
+                .and_then(std::ffi::OsStr::to_str)
                 .unwrap_or_default()
                 .to_string();
             let (chora, how) = resolve(&label, &opts.registry, opts.deeds.as_deref());
@@ -572,7 +578,7 @@ pub async fn load_scans(
             .map(|(_, label, chora, how)| (label.as_str(), chora, how)),
     );
 
-    let mut report = LoadReport::default();
+    let mut planned = Vec::new();
     for (path, label, chora, how) in resolved {
         let detail = match &how {
             Resolution::Registry => String::new(),
@@ -606,12 +612,12 @@ pub async fn load_scans(
                 row.error = Some(format!(
                     "same chora id as `{winner}`, whose scan is loaded instead"
                 ));
-                report.rows.push(row);
+                planned.push(PlannedScan { row, write: None });
                 continue;
             }
         }
 
-        let outcome = async {
+        let write = (|| {
             let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let scan: Value = serde_json::from_str(&text).map_err(|e| format!("not JSON: {e}"))?;
             if !scan.is_object() {
@@ -620,19 +626,46 @@ pub async fn load_scans(
             let source = format!("{}/{label}.json", opts.source_prefix);
             let write = scan_to_write(&label, &scan, chora, &source)?;
             let body = serde_json::to_string(&write).map_err(|e| e.to_string())?;
-            send(client, &opts.server, write.id.as_ref(), body).await
-        }
-        .await;
-        match outcome {
-            Ok((status, id)) => {
-                row.status = status;
-                row.octad_id = Some(id);
+            Ok((write.id, body))
+        })();
+        match write {
+            Ok(w) => planned.push(PlannedScan {
+                row,
+                write: Some(w),
+            }),
+            Err(e) => {
+                row.error = Some(e);
+                planned.push(PlannedScan { row, write: None });
             }
-            Err(e) => row.error = Some(e),
+        }
+    }
+    Ok(planned)
+}
+
+/// Send planned scans to the server at `server`, in order.
+///
+/// A key the server already holds is updated in place (`PUT`), so loading
+/// the same scans twice leaves one octad per repository.  A write the
+/// server refuses is reported as failed and sending continues.
+pub async fn send_planned(
+    client: &reqwest::Client,
+    server: &str,
+    planned: Vec<PlannedScan>,
+) -> LoadReport {
+    let mut report = LoadReport::default();
+    for PlannedScan { mut row, write } in planned {
+        if let Some((key, body)) = write {
+            match send(client, server, key.as_ref(), body).await {
+                Ok((status, id)) => {
+                    row.status = status;
+                    row.octad_id = Some(id);
+                }
+                Err(e) => row.error = Some(e),
+            }
         }
         report.rows.push(row);
     }
-    Ok(report)
+    report
 }
 
 /// For every chora id that more than one scan resolves to, the label whose

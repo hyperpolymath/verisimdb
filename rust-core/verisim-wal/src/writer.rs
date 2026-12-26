@@ -122,29 +122,32 @@ impl WalWriter {
         // Discover existing segments.
         let segments = list_segments(&wal_dir)?;
 
-        let (current_segment, current_file, next_sequence) = if segments.is_empty() {
-            // Fresh WAL: create the first segment.
-            let start_seq = 0;
-            let path = segment_path(&wal_dir, start_seq);
-            let file = create_segment(&wal_dir, &path)?;
-            let segment = SegmentInfo {
-                path,
-                start_sequence: start_seq,
-                file_size: 0,
-            };
-            info!("Initialized fresh WAL at sequence 0");
-            (segment, file, 1u64)
-        } else {
-            // Resume from the last segment (safe: is_empty() checked above).
-            let mut last = segments.last().expect("segments is non-empty").clone();
-            let next_seq = Self::recover_tail(&mut last)?;
-            let file = OpenOptions::new().append(true).open(&last.path)?;
-            info!(
-                segment = %last.path.display(),
-                next_sequence = next_seq,
-                "Resuming WAL"
-            );
-            (last, file, next_seq)
+        let (current_segment, current_file, next_sequence) = match segments.last() {
+            None => {
+                // Fresh WAL: create the first segment.
+                let start_seq = 0;
+                let path = segment_path(&wal_dir, start_seq);
+                let file = create_segment(&wal_dir, &path)?;
+                let segment = SegmentInfo {
+                    path,
+                    start_sequence: start_seq,
+                    file_size: 0,
+                };
+                info!("Initialized fresh WAL at sequence 0");
+                (segment, file, 1u64)
+            }
+            Some(last) => {
+                // Resume from the last segment.
+                let mut last = last.clone();
+                let next_seq = Self::recover_tail(&mut last)?;
+                let file = OpenOptions::new().append(true).open(&last.path)?;
+                info!(
+                    segment = %last.path.display(),
+                    next_sequence = next_seq,
+                    "Resuming WAL"
+                );
+                (last, file, next_seq)
+            }
         };
 
         Ok(Self {

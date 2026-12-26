@@ -51,7 +51,7 @@ ____
 |Workflow |What it gates |Trigger |Notes
 
 |rust-ci.yml
-|fmt, clippy -D warnings, cargo test, doc, audit, deny, bench compile,
+|fmt, clippy -D warnings, cargo test, both again with the `persistent` feature, doc, audit, deny, bench compile,
  llvm-cov ≥60%, fuzz compile, test-evidence, mutants (in-diff, PR)
 |push/PR
 |Coverage installs `cargo-llvm-cov` explicitly (it previously installed

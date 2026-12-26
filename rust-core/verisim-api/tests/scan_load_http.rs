@@ -3,6 +3,7 @@
 
 //! The scan loader against a real server: scans in a temporary directory
 //! are loaded over HTTP, then read back with `GET /api/v1/octads/{id}`.
+//! The `verisim-load-scans` binary is run against the same server.
 //!
 //! The scans and the registry here are small stand-ins written by the
 //! test.  The run over the real `verisimdb-data/scans` is recorded in the
@@ -11,16 +12,20 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use verisim_api::scan_load::{load_scans, LoadOptions, Registry};
+use std::process::{Command, Output};
+use verisim_api::scan_load::{plan_scans, send_planned, LoadOptions, Registry};
 use verisim_api::schema::decode_read;
 use verisim_api::{build_router, mount_with_prefix, ApiConfig, AppState};
 
 const PANLL: &str = "7c88fa4f-896d-8d24-8389-196be4697013";
 const SOLO: &str = "0b6f8a52-3c1e-8d2a-9f60-1a2b3c4d5e6f";
 
-async fn start() -> String {
+async fn start(data: &Path) -> String {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let config = ApiConfig::default();
+    let config = ApiConfig {
+        persistence_dir: Some(data.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let prefix = config.version_prefix.clone();
     let state = AppState::new_async(config).await.expect("state");
     let app = mount_with_prefix(build_router(state), &prefix);
@@ -51,8 +56,8 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[tokio::test]
 async fn scans_load_keyed_by_chora_id_and_read_back() {
-    let server = start().await;
     let dir = temp_dir("main");
+    let server = start(&dir.join("data")).await;
     let scans = dir.join("scans");
     let deeds = dir.join("deeds");
     let panll = json!({
@@ -98,7 +103,8 @@ async fn scans_load_keyed_by_chora_id_and_read_back() {
     };
     let client = reqwest::Client::builder().build().expect("client");
 
-    let report = load_scans(&client, &opts).await.expect("load");
+    let planned = plan_scans(&opts).expect("plan");
+    let report = send_planned(&client, &opts.server, planned).await;
     let by_label = |label: &str| {
         report
             .rows
@@ -160,12 +166,115 @@ async fn scans_load_keyed_by_chora_id_and_read_back() {
     assert_eq!(repo, json!({"label": "nowhere", "chora": "unmapped"}));
 
     // A second load updates the same octads instead of adding more.
-    let again = load_scans(&client, &opts).await.expect("reload");
+    let again = send_planned(&client, &opts.server, plan_scans(&opts).expect("plan")).await;
     assert_eq!(again.mapped(), 2);
     assert!(again
         .rows
         .iter()
         .filter(|r| r.status != "failed" && r.status != "skipped")
         .all(|r| r.status == "updated"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The `verisim-load-scans` binary itself: what it sends, prints, writes and
+// exits with, including the argument handling and the runtime `main` builds.
+
+/// A temporary directory with `scans/` and a one-row `registry/`.
+fn cli_dir(tag: &str) -> PathBuf {
+    let dir = temp_dir(tag);
+    std::fs::create_dir_all(dir.join("registry")).expect("mkdir");
+    write(
+        &dir.join("registry"),
+        "repos.json",
+        &format!(r#"[{{"name":"panll","uuid":"{PANLL}"}}]"#),
+    );
+    dir
+}
+
+fn loader(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_verisim-load-scans"))
+        .args(args)
+        // The server is on loopback; never route it through a proxy.
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .output()
+        .expect("run verisim-load-scans")
+}
+
+/// Run the binary over `dir`, off the async workers so that the server in
+/// this process keeps answering while the child runs.
+async fn load(dir: &Path, server: &str) -> Output {
+    let dir = dir.to_path_buf();
+    let server = server.to_string();
+    tokio::task::spawn_blocking(move || {
+        loader(&[
+            "--scans".as_ref(),
+            dir.join("scans").as_os_str(),
+            "--registry".as_ref(),
+            dir.join("registry").as_os_str(),
+            "--server".as_ref(),
+            server.as_ref(),
+            "--report".as_ref(),
+            dir.join("report.jsonl").as_os_str(),
+        ])
+    })
+    .await
+    .expect("join")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_loads_reports_and_exits_by_outcome() {
+    let server = start().await;
+    let dir = cli_dir("load");
+    std::fs::write(dir.join("scans/panll.json"), r#"{"weak_points":[]}"#).expect("scan");
+
+    let out = load(&dir, &server).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(stdout.contains("mapped:        1"), "{stdout}");
+    assert!(stdout.contains("failed:        0"), "{stdout}");
+    let report = std::fs::read_to_string(dir.join("report.jsonl")).expect("report");
+    assert_eq!(report.lines().count(), 1, "{report}");
+    assert!(report.contains(&format!("repo-health-{PANLL}")), "{report}");
+
+    // The octad is really on the server, so the runtime did send.
+    let client = reqwest::Client::builder().build().expect("client");
+    let got = client
+        .get(format!("{server}/octads/repo-health-{PANLL}"))
+        .send()
+        .await
+        .expect("get");
+    assert!(got.status().is_success(), "{}", got.status());
+
+    // One file that cannot be loaded makes the whole run exit 1.
+    std::fs::write(dir.join("scans/broken.json"), "[1,2").expect("scan");
+    let out = load(&dir, &server).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(stdout.contains("failed:        1"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_exits_2_when_it_cannot_start() {
+    let out = loader(&[]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).starts_with("usage: verisim-load-scans"),
+        "{out:?}"
+    );
+
+    let dir = cli_dir("noscans");
+    let out = loader(&[
+        "--scans".as_ref(),
+        dir.join("absent").as_os_str(),
+        "--registry".as_ref(),
+        dir.join("registry").as_os_str(),
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("absent"),
+        "{out:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
