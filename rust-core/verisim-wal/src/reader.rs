@@ -12,9 +12,9 @@ use std::path::{Path, PathBuf};
 
 use tracing::{debug, warn};
 
-use crate::entry::{WalEntry, WalOperation, MAX_ENTRY_SIZE};
+use crate::entry::{WalEntry, WalOperation};
 use crate::error::{WalError, WalResult};
-use crate::segment::list_segments;
+use crate::segment::{list_segments, scan_segment, segment_name};
 
 // ---------------------------------------------------------------------------
 // WalReader
@@ -84,6 +84,34 @@ impl WalReader {
     /// Replay all entries from the beginning of the WAL.
     pub fn replay_all(&self) -> WalResult<WalEntryIterator> {
         self.replay_from(0)
+    }
+
+    /// Replay every entry, or fail if any acknowledged entry may be missing.
+    ///
+    /// Recovery must use this rather than `replay_all`, which skips what it
+    /// cannot read. The only thing tolerated is an unreadable end of the last
+    /// segment: that is an append the crash interrupted.
+    pub fn replay_verified(&self) -> WalResult<WalEntryIterator> {
+        let segments = list_segments(&self.wal_dir)?;
+        let mut entries: Vec<WalEntry> = Vec::new();
+        for (index, segment) in segments.iter().enumerate() {
+            let mut scan = scan_segment(&fs::read(&segment.path)?);
+            let is_last = index + 1 == segments.len();
+            let torn = scan.tail.take().map(|reason| (scan.valid_len, reason));
+            if let Some((offset, reason)) = scan.damage.or(torn.filter(|_| !is_last)) {
+                return Err(WalError::Damaged {
+                    segment: segment_name(&segment.path),
+                    offset: offset as u64,
+                    reason,
+                });
+            }
+            entries.append(&mut scan.entries);
+        }
+        entries.sort_by_key(|entry| entry.sequence);
+        Ok(WalEntryIterator {
+            entries,
+            position: 0,
+        })
     }
 
     /// Find the sequence number of the last checkpoint entry in the WAL.
@@ -172,93 +200,17 @@ impl ExactSizeIterator for WalEntryIterator {}
 
 /// Read all valid entries from a single segment file.
 ///
-/// Corrupted entries (CRC mismatch) are logged and skipped. Truncated
-/// entries at the end of the file are silently ignored (they indicate a
-/// crash during write).
+/// Unreadable stretches are logged and skipped, including ones whose length
+/// field is damaged. Use [`WalReader::replay_verified`] to refuse them instead.
 fn read_segment_entries(path: &Path) -> WalResult<Vec<WalEntry>> {
-    let data = fs::read(path)?;
-    let mut entries = Vec::new();
-    let mut offset = 0usize;
-    let segment_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "<unknown>".to_string());
-
-    while offset + 4 <= data.len() {
-        // Read entry_length (u32 LE).
-        let entry_length =
-            u32::from_le_bytes(data[offset..offset + 4].try_into().map_err(|_| {
-                WalError::TruncatedEntry {
-                    segment: segment_name.clone(),
-                    offset: offset as u64,
-                }
-            })?);
-
-        // Validate entry_length.
-        if entry_length == 0 {
-            // Zero-length entry is a padding sentinel; stop reading.
-            break;
-        }
-
-        if entry_length > MAX_ENTRY_SIZE {
-            warn!(
-                offset,
-                entry_length,
-                segment = %segment_name,
-                "Entry declares unreasonable length, stopping segment read"
-            );
-            break;
-        }
-
-        // Check if the full entry fits in the remaining data.
-        let entry_end = offset + 4 + entry_length as usize;
-        if entry_end > data.len() {
-            // Truncated entry at end of segment (crash during write).
-            debug!(
-                offset,
-                entry_length,
-                available = data.len() - offset - 4,
-                segment = %segment_name,
-                "Truncated entry at end of segment (expected after crash)"
-            );
-            break;
-        }
-
-        // Try to deserialize the entry.
-        let entry_data = &data[offset + 4..entry_end];
-        match WalEntry::deserialize(entry_data, entry_length) {
-            Ok(entry) => {
-                entries.push(entry);
-            }
-            Err(WalError::CrcMismatch {
-                sequence,
-                expected,
-                actual,
-            }) => {
-                warn!(
-                    sequence,
-                    expected = format!("{expected:#010x}"),
-                    actual = format!("{actual:#010x}"),
-                    offset,
-                    segment = %segment_name,
-                    "Skipping corrupted WAL entry (CRC mismatch)"
-                );
-                // Continue to next entry.
-            }
-            Err(other) => {
-                warn!(
-                    error = %other,
-                    offset,
-                    segment = %segment_name,
-                    "Skipping unreadable WAL entry"
-                );
-            }
-        }
-
-        offset = entry_end;
+    let scan = scan_segment(&fs::read(path)?);
+    if let Some((offset, reason)) = &scan.damage {
+        warn!(segment = %segment_name(path), offset, reason, "Skipping damaged WAL entries");
     }
-
-    Ok(entries)
+    if let Some(reason) = &scan.tail {
+        warn!(segment = %segment_name(path), offset = scan.valid_len, reason, "Ignoring unreadable end of WAL segment");
+    }
+    Ok(scan.entries)
 }
 
 #[cfg(test)]
@@ -439,6 +391,68 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].entity_id, "good-1");
         assert_eq!(entries[1].entity_id, "good-3");
+    }
+
+    /// Three entries, with one byte of the file at `offset(second entry)` flipped.
+    fn wal_with_damaged_second_entry(offset_in_entry: usize) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::open(dir.path(), SyncMode::Fsync).unwrap();
+        for id in ["good-1", "damaged", "good-3"] {
+            writer.append(test_entry(id, WalModality::Graph)).unwrap();
+        }
+        let path = list_segments(dir.path()).unwrap()[0].path.clone();
+        let mut data = fs::read(&path).unwrap();
+        let second = 4 + u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+        data[second + offset_in_entry] ^= 0xFF;
+        fs::write(path, data).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verified_replay_refuses_damage_wherever_it_is_in_the_entry() {
+        // Length field, checksum, sequence, timestamp and identifier.
+        for offset in [0, 1, 2, 3, 4, 8, 16, 30] {
+            let dir = wal_with_damaged_second_entry(offset);
+            let result = WalReader::open(dir.path()).unwrap().replay_verified();
+            assert!(
+                matches!(result, Err(WalError::Damaged { .. })),
+                "byte {offset} of the entry"
+            );
+        }
+    }
+
+    #[test]
+    fn a_damaged_length_does_not_hide_the_entries_after_it() {
+        let dir = wal_with_damaged_second_entry(2);
+        let ids: Vec<String> = WalReader::open(dir.path())
+            .unwrap()
+            .replay_all()
+            .unwrap()
+            .map(|e| e.entity_id)
+            .collect();
+        assert_eq!(ids, ["good-1", "good-3"]);
+    }
+
+    #[test]
+    fn verified_replay_tolerates_a_torn_tail_in_the_last_segment_only() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::open(dir.path(), SyncMode::Fsync).unwrap();
+        writer
+            .append(test_entry("one", WalModality::Graph))
+            .unwrap();
+        let path = writer.current_segment().path.clone();
+        let mut data = fs::read(&path).unwrap();
+        data.extend_from_slice(&[9, 0, 0]);
+        fs::write(&path, data).unwrap();
+
+        let reader = WalReader::open(dir.path()).unwrap();
+        assert_eq!(reader.replay_verified().unwrap().len(), 1);
+
+        writer.rotate().unwrap();
+        assert!(matches!(
+            reader.replay_verified(),
+            Err(WalError::Damaged { .. })
+        ));
     }
 
     #[test]

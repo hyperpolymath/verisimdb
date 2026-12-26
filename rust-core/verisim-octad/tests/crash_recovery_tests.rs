@@ -11,7 +11,7 @@ use verisim_document::TantivyDocumentStore;
 use verisim_graph::SimpleGraphStore;
 use verisim_octad::{
     InMemoryOctadStore, OctadConfig, OctadDocumentInput, OctadId, OctadInput, OctadSnapshot,
-    OctadSpatialInput, OctadStore,
+    OctadSpatialInput, OctadStore, OctadTensorInput, OctadVectorInput,
 };
 use verisim_semantic::InMemorySemanticStore;
 use verisim_temporal::InMemoryVersionStore;
@@ -274,4 +274,136 @@ async fn committed_update_replays_version_and_accumulated_modality_presence() {
     assert!(status.modality_status.document);
     assert!(status.modality_status.spatial);
     assert!(status.modality_status.temporal);
+}
+
+fn vector(embedding: Vec<f32>) -> OctadInput {
+    OctadInput {
+        vector: Some(OctadVectorInput {
+            embedding,
+            model: None,
+        }),
+        ..doc("Vector", "body")
+    }
+}
+
+/// A store whose vector dimension matches the inputs above.
+fn create_vector_store(wal: &Path) -> TestStore {
+    InMemoryOctadStore::new(
+        OctadConfig {
+            vector_dimension: 3,
+            ..Default::default()
+        },
+        Arc::new(SimpleGraphStore::new()),
+        Arc::new(BruteForceVectorStore::new(3, DistanceMetric::Cosine)),
+        Arc::new(TantivyDocumentStore::in_memory().unwrap()),
+        Arc::new(InMemoryTensorStore::new()),
+        Arc::new(InMemorySemanticStore::new()),
+        Arc::new(InMemoryVersionStore::new()),
+        Arc::new(verisim_provenance::InMemoryProvenanceStore::new()),
+        Arc::new(verisim_spatial::InMemorySpatialStore::new()),
+    )
+    .with_wal(wal, verisim_wal::SyncMode::Fsync)
+    .expect("WAL init")
+}
+
+#[tokio::test]
+async fn a_rejected_write_does_not_stop_the_store_from_restarting() {
+    let bad_tensor = OctadInput {
+        tensor: Some(OctadTensorInput {
+            shape: vec![2, 2],
+            data: vec![1.0],
+        }),
+        ..doc("Bad tensor", "body")
+    };
+    let bad_place = OctadInput {
+        spatial: Some(OctadSpatialInput {
+            latitude: 123.0,
+            longitude: 0.0,
+            altitude: None,
+            geometry_type: None,
+            srid: None,
+            properties: HashMap::new(),
+        }),
+        ..doc("Bad place", "body")
+    };
+    for (what, bad) in [
+        ("wrong dimension", vector(vec![1.0])),
+        ("infinite component", vector(vec![1.0, f32::INFINITY, 0.0])),
+        ("tensor shape", bad_tensor),
+        ("latitude", bad_place),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join("wal");
+        let id = {
+            let store = create_vector_store(&wal);
+            let id = store.create(doc("Keep", "body")).await.unwrap().id;
+            assert!(store.create(bad.clone()).await.is_err(), "create: {what}");
+            assert!(store.update(&id, bad).await.is_err(), "update: {what}");
+            let kept = store.get(&id).await.unwrap().unwrap();
+            assert_eq!(
+                kept.document.unwrap().title,
+                "Keep",
+                "a refused update must change nothing: {what}"
+            );
+            id
+        };
+        let restarted = create_vector_store(&wal);
+        let recovered = restarted.replay_wal(&wal).await;
+        assert_eq!(recovered.unwrap_or_else(|e| panic!("{what}: {e}")), 1);
+        assert!(restarted.status(&id).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_updates_of_one_entity_all_apply_and_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    let store = Arc::new(create_store(wal.to_str().unwrap()));
+    let id = store.create(doc("v1", "body")).await.unwrap().id;
+
+    let tasks: Vec<_> = (0..16)
+        .map(|n| {
+            let (store, id) = (Arc::clone(&store), id.clone());
+            tokio::spawn(async move { store.update(&id, doc(&format!("u{n}"), "body")).await })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap().unwrap();
+    }
+    drop(store);
+
+    let restarted = create_store(wal.to_str().unwrap());
+    assert_eq!(restarted.replay_wal(&wal).await.unwrap(), 1);
+    assert_eq!(restarted.status(&id).await.unwrap().unwrap().version, 17);
+}
+
+#[tokio::test]
+async fn writes_after_a_crash_in_mid_append_survive_the_next_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("wal");
+    let first = {
+        let store = create_store(wal.to_str().unwrap());
+        store.create(doc("First", "body")).await.unwrap().id
+    };
+    let segment = std::fs::read_dir(&wal)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes.extend_from_slice(&[200, 0, 0, 0, 1, 2, 3]);
+    std::fs::write(&segment, bytes).unwrap();
+
+    let second = {
+        let store = create_store(wal.to_str().unwrap());
+        assert_eq!(store.replay_wal(&wal).await.unwrap(), 1);
+        store.create(doc("Second", "body")).await.unwrap().id
+    };
+
+    let store = create_store(wal.to_str().unwrap());
+    assert_eq!(store.replay_wal(&wal).await.unwrap(), 2);
+    for id in [first, second] {
+        assert!(store.status(&id).await.unwrap().is_some());
+    }
 }

@@ -73,6 +73,25 @@ pub enum WalError {
     /// Attempted to read past the end of a segment file.
     #[error("Unexpected end of segment at offset {0}")]
     UnexpectedEof(u64),
+
+    /// The log is damaged somewhere other than its torn tail: bytes that can no
+    /// longer be read are followed by entries that can, or a closed segment
+    /// does not end on an entry boundary. Continuing would silently drop
+    /// acknowledged writes.
+    #[error("WAL segment {segment} is damaged at offset {offset}: {reason}. Refusing to continue, because acknowledged writes would be dropped silently")]
+    Damaged {
+        /// The segment file name.
+        segment: String,
+        /// The byte offset of the first unreadable byte.
+        offset: u64,
+        /// What was wrong there.
+        reason: String,
+    },
+
+    /// An earlier write or fsync failed and its effect on the file could not be
+    /// undone or established, so the writer accepts nothing more.
+    #[error("WAL writer stopped after an earlier failure: {0}. Reopen the log to recover")]
+    Poisoned(String),
 }
 
 /// Convenience type alias for WAL results.

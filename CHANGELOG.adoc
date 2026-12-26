@@ -9,6 +9,25 @@ All notable changes to VeriSimDB are documented here. This project uses https://
 
 == [Unreleased]
 
+=== Fixed — text search and restarts follow updates and deletions (2026-12-25)
+
+- *Updating or deleting a document now removes the old text.* Identifiers were indexed word by word, so removing a document by its whole identifier matched nothing: the old text stayed searchable, each update stored one more copy, and after a restart `get` could return an old one. Deleting `report` removed `report-2024` from the search instead. Identifiers are now indexed whole.
+- *Existing persistent indexes are not converted.* They keep their schema and work correctly from now on. Copies that an earlier version left behind stay until the document is written again; the server logs the identifiers concerned at start, because the index does not say which copy is the newest.
+
+=== Fixed — a refused write no longer stops the store from restarting (2026-12-25)
+
+- *Input is checked before it is logged*: a vector of the wrong dimension or with an infinite component, a tensor whose data does not fit its shape, impossible coordinates and semantic constraint violations are refused before anything is written. They used to leave an operation in the log without a commit, sometimes with part of the entity written, and the next start refused the whole log.
+- *One write at a time per entity*: concurrent updates of one octad interleaved in the log, with the same result.
+- *A write is acknowledged only when its commit is in the log*; a failure to log it was ignored. Failures while deleting are reported too.
+
+=== Fixed — the write-ahead log no longer loses acknowledged writes (2026-12-25)
+
+- *Writes after a crash*: a crash during an append left part of an entry at the end of the log, and everything written after the restart was put behind it, where the next recovery could not find it. The interrupted append is now cut off on open. Its bytes are kept beside the segment in a `.torn-<offset>` file.
+- *Damage is refused, not skipped*: recovery uses the new `WalReader::replay_verified`, which stops with the segment and offset when an entry in the middle of the log cannot be read. Before, the entries were dropped with a log line, and a damaged length field dropped the whole rest of the segment. A server whose log is already damaged this way now refuses to start and says where, instead of serving without the lost writes.
+- *Oversized entries* (over 64 MiB) are refused on append. They were accepted and then hid every later entry from recovery.
+- *Failed writes and fsyncs*: a partial write is undone. If it cannot be, or if an fsync fails, the writer accepts nothing more until it is reopened.
+- *Rotation*: a manual rotation right after an automatic one emptied the current segment. Segments are now named after their first entry, as documented, and never overwritten; the directory is synced when one is created.
+- *Pruning* kept the wrong segment when a checkpoint lay in the middle of one, deleting entries newer than the checkpoint.
 === Fixed — a damaged store file is refused, not read as empty or wrong (2026-12-25)
 
 - *The persistent server verifies its seven redb files when it starts*, and refuses one that is damaged. The message names the file, and the file is not written to. Before, the server started on it: a damaged table name read as "no data yet", and damaged contents were returned as if they were sound.

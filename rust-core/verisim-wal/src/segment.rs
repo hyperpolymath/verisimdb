@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::debug;
 
+use crate::entry::{WalEntry, FIXED_FIELDS_SIZE, MAX_ENTRY_SIZE};
 use crate::error::{WalError, WalResult};
 
 /// Default maximum segment size in bytes (64 MiB).
@@ -71,6 +72,23 @@ pub fn segment_path(wal_dir: &Path, start_sequence: u64) -> PathBuf {
     wal_dir.join(segment_filename(start_sequence))
 }
 
+/// The file name of a segment, for messages.
+pub(crate) fn segment_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "<unknown>".to_string())
+}
+
+/// Make the creation or removal of files in a directory durable. Without this
+/// a power cut can lose a whole new segment although its contents were synced.
+pub(crate) fn sync_dir(dir: &Path) -> WalResult<()> {
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
 /// Parse the starting sequence number from a segment file name.
 ///
 /// Returns `None` if the name does not match the expected pattern.
@@ -117,38 +135,121 @@ pub fn list_segments(wal_dir: &Path) -> WalResult<Vec<SegmentInfo>> {
     Ok(segments)
 }
 
-/// Remove segment files whose starting sequence is strictly less than the
-/// given checkpoint sequence. These segments are safe to delete because all
-/// their entries have been durably applied.
+/// The result of walking the frames of one segment.
+pub(crate) struct SegmentScan {
+    /// Entries that passed their checksum, in file order.
+    pub entries: Vec<WalEntry>,
+    /// Offset and reason of the first frame that is unreadable and is
+    /// followed by a readable one.
+    pub damage: Option<(usize, String)>,
+    /// Length of the prefix ending at the last readable entry.
+    pub valid_len: usize,
+    /// Why the bytes after `valid_len`, if any, could not be read.
+    pub tail: Option<String>,
+}
+
+/// Walk every frame of a segment. Never fails: what is wrong is reported in
+/// the result, so each caller decides whether it can carry on.
+pub(crate) fn scan_segment(data: &[u8]) -> SegmentScan {
+    let mut scan = SegmentScan {
+        entries: Vec::new(),
+        damage: None,
+        valid_len: 0,
+        tail: None,
+    };
+    // First unreadable frame since the last readable entry.
+    let mut unread: Option<(usize, String)> = None;
+    let mut offset = 0usize;
+
+    while offset < data.len() {
+        match read_frame(data, offset) {
+            Ok((entry, end)) => {
+                if let Some(earlier) = unread.take() {
+                    scan.damage.get_or_insert(earlier);
+                }
+                scan.entries.push(entry);
+                scan.valid_len = end;
+                offset = end;
+            }
+            Err(reason) => {
+                // Its length field cannot be trusted either, so look for the next
+                // readable entry byte by byte: finding one means this is damage,
+                // not a torn tail.
+                unread.get_or_insert((offset, reason));
+                match (offset + 1..data.len()).find(|&o| read_frame(data, o).is_ok()) {
+                    Some(next) => offset = next,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    scan.tail = unread.map(|(_, reason)| reason);
+    scan
+}
+
+/// Read the entry framed at `offset`, returning it and the offset after it.
+fn read_frame(data: &[u8], offset: usize) -> Result<(WalEntry, usize), String> {
+    let Some(length) = data
+        .get(offset..offset + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+    else {
+        return Err("incomplete length field".into());
+    };
+    let smallest = 4 + FIXED_FIELDS_SIZE + 4 + 4;
+    if (length as usize) < smallest || length > MAX_ENTRY_SIZE {
+        return Err(format!("impossible entry length {length}"));
+    }
+    let end = offset + 4 + length as usize;
+    let Some(body) = data.get(offset + 4..end) else {
+        return Err(format!(
+            "entry of {length} bytes runs past the end of the segment"
+        ));
+    };
+    // Cheap structural check before the checksum: the two inner lengths must
+    // add up to the outer one. It keeps the byte-by-byte search linear.
+    let field = |at: usize| {
+        body.get(at..at + 4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(|b| u32::from_le_bytes(b) as usize)
+    };
+    let consistent = field(4 + FIXED_FIELDS_SIZE)
+        .and_then(|id_len| Some((id_len, field(4 + FIXED_FIELDS_SIZE + 4 + id_len)?)))
+        .is_some_and(|(id_len, payload_len)| smallest + id_len + payload_len == length as usize);
+    if !consistent {
+        return Err("inner lengths do not match the entry length".into());
+    }
+    WalEntry::deserialize(body, length)
+        .map(|entry| (entry, end))
+        .map_err(|error| error.to_string())
+}
+
+/// Remove segment files that lie entirely before the given checkpoint sequence.
+/// These segments are safe to delete because all their entries have been
+/// durably applied. The segment holding the checkpoint is kept even when it
+/// starts earlier: it also holds the entries written after the checkpoint.
 ///
 /// Returns the number of segments removed.
 pub fn prune_segments_before(wal_dir: &Path, checkpoint_sequence: u64) -> WalResult<usize> {
     let segments = list_segments(wal_dir)?;
     let mut removed = 0;
 
-    for segment in &segments {
-        // Only remove segments that are entirely before the checkpoint.
-        // A segment starting at sequence N may contain entries up to the
-        // start of the next segment, so we need to check against the next
-        // segment's start_sequence. For safety, we only remove segments
-        // whose start_sequence is strictly less than the checkpoint AND
-        // there exists a later segment (so we never remove the only segment).
-        if segment.start_sequence < checkpoint_sequence {
-            // Check if there is a later segment that covers the checkpoint.
-            let has_later_segment = segments
-                .iter()
-                .any(|s| s.start_sequence >= checkpoint_sequence);
-
-            if has_later_segment {
-                debug!(
-                    path = %segment.path.display(),
-                    start_sequence = segment.start_sequence,
-                    "Pruning WAL segment (before checkpoint {checkpoint_sequence})"
-                );
-                fs::remove_file(&segment.path)?;
-                removed += 1;
-            }
+    // Everything in a segment precedes the start of the next one, so a segment
+    // is wholly before the checkpoint only if its successor starts at or before
+    // it. The last segment has no successor and is never removed.
+    for pair in segments.windows(2) {
+        let (segment, next) = (&pair[0], &pair[1]);
+        if next.start_sequence > checkpoint_sequence {
+            break;
         }
+        debug!(
+            path = %segment.path.display(),
+            start_sequence = segment.start_sequence,
+            "Pruning WAL segment (before checkpoint {checkpoint_sequence})"
+        );
+        fs::remove_file(&segment.path)?;
+        removed += 1;
     }
 
     Ok(removed)
@@ -265,6 +366,23 @@ mod tests {
         let remaining = list_segments(&dir.path).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].start_sequence, 100);
+    }
+
+    #[test]
+    fn prune_keeps_the_segment_that_spans_the_checkpoint() {
+        let dir = TestDir::new();
+        dir.create_segment(0, 100);
+        dir.create_segment(10, 100);
+        dir.create_segment(20, 100);
+
+        // Segment 10 holds 10..=19, so entries 16..=19 are after checkpoint 15.
+        assert_eq!(prune_segments_before(&dir.path, 15).unwrap(), 1);
+        let kept: Vec<u64> = list_segments(&dir.path)
+            .unwrap()
+            .iter()
+            .map(|s| s.start_sequence)
+            .collect();
+        assert_eq!(kept, vec![10, 20]);
     }
 
     #[test]

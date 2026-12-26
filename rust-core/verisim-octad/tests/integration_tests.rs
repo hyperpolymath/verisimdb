@@ -306,3 +306,29 @@ async fn test_high_dimension_vector_search() {
     let results = store.search_similar(&query, 5).await.unwrap();
     assert_eq!(results.len(), 5);
 }
+
+/// A search must not find an octad by a text it no longer has.
+#[tokio::test]
+async fn text_search_follows_updates_and_deletions() {
+    let store = create_test_store(3);
+    let doc = |body: &str| OctadBuilder::new().with_document("Title", body).build();
+    let kept = store.create(doc("formertext")).await.unwrap();
+    store.update(&kept.id, doc("currenttext")).await.unwrap();
+    assert_eq!(store.search_text("currenttext", 10).await.unwrap().len(), 1);
+    assert!(store
+        .search_text("formertext", 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // A deleted octad must not take the place of a live one in a short result.
+    let deleted = store.create(doc("sharedtext sharedtext")).await.unwrap();
+    let live = store
+        .create(doc("sharedtext and more words"))
+        .await
+        .unwrap();
+    store.delete(&deleted.id).await.unwrap();
+    let hits = store.search_text("sharedtext", 1).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, live.id);
+}
