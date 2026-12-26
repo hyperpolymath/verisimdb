@@ -66,6 +66,24 @@ jobs:
           toolchain: stable
       - run: cargo test --workspace --no-fail-fast
 
+  persistent:
+    # The server that keeps its data is built with this feature and no other
+    # job compiles it on a pull request: redb 5 broke it on 2026-12-04 and
+    # nothing here noticed.
+    name: clippy + test (persistent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --workspace --all-targets --no-deps --features verisim-api/persistent -- -D warnings
+      - run: cargo test --workspace --no-fail-fast --features verisim-api/persistent
+
   doc:
     name: cargo doc
     runs-on: ubuntu-latest

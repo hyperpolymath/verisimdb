@@ -17,14 +17,18 @@ use verisim_api::{build_router, mount_with_prefix, ApiConfig, AppState};
 struct Server {
     base: String,
     client: reqwest::Client,
+    /// Holds the stores under the `persistent` feature, one directory per test.
+    _dir: tempfile::TempDir,
 }
 
 async fn start() -> Server {
     // reqwest is built without a default TLS provider; the binary installs
     // aws-lc-rs, so the test does too (it is not used for plain HTTP).
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().expect("data directory");
     let config = ApiConfig {
         vector_dimension: 3,
+        persistence_dir: Some(dir.path().to_string_lossy().into_owned()),
         ..Default::default()
     };
     let prefix = config.version_prefix.clone();
@@ -41,6 +45,7 @@ async fn start() -> Server {
     Server {
         base: format!("http://{addr}{prefix}"),
         client: reqwest::Client::builder().build().expect("client"),
+        _dir: dir,
     }
 }
 

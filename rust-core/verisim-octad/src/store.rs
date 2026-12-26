@@ -23,6 +23,30 @@ use crate::{
 use verisim_tensor::DType;
 use verisim_wal::{SyncMode, WalEntry, WalModality, WalOperation, WalWriter};
 
+/// Number of write locks shared out among the entities.
+const WRITE_LOCKS: usize = 256;
+
+/// The annotation stored for an entity's semantic input.
+fn semantic_annotation(id: &OctadId, input: &OctadSemanticInput) -> SemanticAnnotation {
+    let properties = input
+        .properties
+        .iter()
+        .map(|(key, value)| {
+            let value = SemanticValue::TypedLiteral {
+                value: value.clone(),
+                datatype: "https://www.w3.org/2001/XMLSchema#string".to_string(),
+            };
+            (key.clone(), value)
+        })
+        .collect();
+    SemanticAnnotation {
+        entity_id: id.as_str().to_string(),
+        types: input.types.clone(),
+        properties,
+        provenance: Provenance::default(),
+    }
+}
+
 /// Snapshot of a Octad for versioning
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OctadSnapshot {
@@ -54,8 +78,10 @@ where
     octads: Arc<RwLock<HashMap<String, OctadStatus>>>,
     /// ACID transaction manager for cross-modality atomicity
     txn_manager: Arc<TransactionManager>,
-    /// Serialises creates under a client-chosen key (see `create_with_id`).
-    create_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Serialises writes to one entity. Its WAL intent and commit marker must be
+    /// adjacent, or recovery cannot pair them and refuses the whole log. An
+    /// entity always maps to the same lock; unrelated ones rarely share one.
+    write_locks: Arc<[tokio::sync::Mutex<()>; WRITE_LOCKS]>,
     /// Optional write-ahead log for crash recovery.
     /// When present, all modality writes are logged before execution.
     wal: Option<Arc<tokio::sync::Mutex<WalWriter>>>,
@@ -108,7 +134,7 @@ where
             config,
             octads: Arc::new(RwLock::new(HashMap::new())),
             txn_manager: Arc::new(TransactionManager::new()),
-            create_gate: Arc::new(tokio::sync::Mutex::new(())),
+            write_locks: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
             wal: None,
             graph,
             vector,
@@ -143,6 +169,87 @@ where
             })?;
         self.wal = Some(Arc::new(tokio::sync::Mutex::new(writer)));
         Ok(self)
+    }
+
+    /// Wait for exclusive write access to one entity.
+    async fn lock_entity(&self, id: &OctadId) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hasher = DefaultHasher::new();
+        id.as_str().hash(&mut hasher);
+        let slot = hasher.finish() % WRITE_LOCKS as u64;
+        self.write_locks[slot as usize].lock().await
+    }
+
+    /// Refuse input that a modality would reject, before the WAL intent is
+    /// written. Rejected later, it leaves the entity half written and an intent
+    /// without a commit, after which the store cannot be recovered.
+    ///
+    /// Returns the WAL payload.
+    async fn check_input(&self, id: &OctadId, input: &OctadInput) -> Result<Vec<u8>, OctadError> {
+        let invalid = |message: String| Err(OctadError::ValidationError(message));
+        if let Some(vector) = &input.vector {
+            if vector.embedding.len() != self.config.vector_dimension {
+                return invalid(format!(
+                    "Vector dimension mismatch: expected {}, got {}",
+                    self.config.vector_dimension,
+                    vector.embedding.len()
+                ));
+            }
+            // JSON has no infinity or NaN: the WAL would hold `null` instead.
+            if let Some(at) = vector.embedding.iter().position(|x| !x.is_finite()) {
+                return invalid(format!("Vector component {at} is not a finite number"));
+            }
+        }
+        if let Some(tensor) = &input.tensor {
+            let expected = tensor
+                .shape
+                .iter()
+                .try_fold(1usize, |size, axis| size.checked_mul(*axis));
+            if expected != Some(tensor.data.len()) {
+                return invalid(format!(
+                    "Tensor data length {} does not match shape {:?}",
+                    tensor.data.len(),
+                    tensor.shape
+                ));
+            }
+            if let Some(at) = tensor.data.iter().position(|x| !x.is_finite()) {
+                return invalid(format!("Tensor element {at} is not a finite number"));
+            }
+        }
+        if let Some(spatial) = &input.spatial {
+            Coordinates::new(spatial.latitude, spatial.longitude, spatial.altitude)
+                .map_err(|e| OctadError::ValidationError(e.to_string()))?;
+        }
+        if let Some(semantic) = &input.semantic {
+            let violations = self
+                .semantic
+                .validate(&semantic_annotation(id, semantic))
+                .await
+                .map_err(|e| OctadError::ModalityError {
+                    modality: "semantic".to_string(),
+                    message: e.to_string(),
+                })?;
+            if !violations.is_empty() {
+                return invalid(violations.join("; "));
+            }
+        }
+        serde_json::to_vec(input)
+            .map_err(|e| OctadError::ValidationError(format!("Input cannot be logged: {e}")))
+    }
+
+    /// Record in the WAL that the pending operation on this entity is complete.
+    ///
+    /// Until this succeeds the write is not durable, so its failure must reach
+    /// the caller.
+    async fn wal_commit(&self, entity_id: &str) -> Result<(), OctadError> {
+        self.wal_append(
+            WalOperation::Checkpoint,
+            WalModality::All,
+            entity_id,
+            b"COMMITTED",
+        )
+        .await?;
+        self.wal_checkpoint().await
     }
 
     /// Access the transaction manager for diagnostics or external coordination.
@@ -219,9 +326,9 @@ where
     /// duplicate live inserts, updates/deletes of absent entities or version overflow.
     /// Returns `OctadError::ModalityError` for WAL reader or checkpoint failures.
     /// Reader and validation failures leave the registry unchanged; checkpoint
-    /// failures occur after its replacement. The WAL reader skips corrupt or
-    /// unreadable entries and ignores truncated tails rather than returning errors
-    /// for them; validation applies to the entries it yields.
+    /// failures occur after its replacement. A damaged WAL is such a failure; only
+    /// an unreadable end of the last segment is tolerated, because that is an
+    /// append the crash interrupted before it was acknowledged.
     pub async fn replay_wal(
         &self,
         wal_dir: impl AsRef<std::path::Path>,
@@ -275,7 +382,7 @@ where
         let mut committed_count = 0usize;
 
         for entry in reader
-            .replay_all()
+            .replay_verified()
             .map_err(|error| OctadError::ModalityError {
                 modality: "wal".to_string(),
                 message: format!("WAL replay failed: {error}"),
@@ -559,23 +666,7 @@ where
         id: &OctadId,
         input: &OctadSemanticInput,
     ) -> Result<SemanticAnnotation, OctadError> {
-        let mut properties = HashMap::new();
-        for (key, value) in &input.properties {
-            properties.insert(
-                key.clone(),
-                SemanticValue::TypedLiteral {
-                    value: value.clone(),
-                    datatype: "https://www.w3.org/2001/XMLSchema#string".to_string(),
-                },
-            );
-        }
-
-        let annotation = SemanticAnnotation {
-            entity_id: id.as_str().to_string(),
-            types: input.types.clone(),
-            properties,
-            provenance: Provenance::default(),
-        };
+        let annotation = semantic_annotation(id, input);
 
         self.semantic
             .annotate(&annotation)
@@ -676,6 +767,7 @@ where
         }
         if written_modalities.document {
             self.document.delete(id.as_str()).await.ok();
+            self.document.commit().await.ok();
         }
         if written_modalities.tensor {
             self.tensor.delete(id.as_str()).await.ok();
@@ -702,22 +794,12 @@ where
     }
 
     /// Create an octad under the given key (the body of `create` and
-    /// `create_with_id`; the caller has settled that the key is free).
+    /// `create_with_id`; the caller holds the entity's write lock and has settled
+    /// that the key is free).
     async fn create_entity(&self, id: OctadId, input: OctadInput) -> Result<Octad, OctadError> {
         let now = Timestamp::now();
         let entity_id_str = id.as_str().to_string();
-
-        // Write PENDING intent to WAL before any modality writes.
-        // On crash recovery, PENDING entries without a matching COMMITTED
-        // entry indicate incomplete operations that need rollback.
-        let input_payload = serde_json::to_vec(&input).unwrap_or_default();
-        self.wal_append(
-            WalOperation::Insert,
-            WalModality::All,
-            &entity_id_str,
-            &input_payload,
-        )
-        .await?;
+        let input_payload = self.check_input(&id, &input).await?;
 
         // Begin ACID transaction — acquire exclusive locks on all requested
         // modalities before writing, ensuring atomicity across the octad.
@@ -750,6 +832,21 @@ where
                     "Failed to acquire lock on {modality}: {e}"
                 )));
             }
+        }
+
+        // Write PENDING intent to WAL before any modality writes, once nothing but
+        // a storage failure can stop them.
+        if let Err(e) = self
+            .wal_append(
+                WalOperation::Insert,
+                WalModality::All,
+                &entity_id_str,
+                &input_payload,
+            )
+            .await
+        {
+            self.txn_manager.rollback(txn_id).await.ok();
+            return Err(e);
         }
 
         // Track which modalities have been successfully written so we can
@@ -928,22 +1025,13 @@ where
             modality_status: modality_status.clone(),
         };
 
+        self.wal_commit(&entity_id_str).await?;
+
         // Store in registry
         self.octads
             .write()
             .await
             .insert(id.as_str().to_string(), status.clone());
-
-        // Write COMMITTED marker to WAL and checkpoint for crash recovery.
-        self.wal_append(
-            WalOperation::Checkpoint,
-            WalModality::All,
-            &entity_id_str,
-            b"COMMITTED",
-        )
-        .await
-        .ok();
-        self.wal_checkpoint().await.ok();
 
         info!(id = %id, modalities = ?modality_status, "Created octad (transaction committed)");
 
@@ -1147,14 +1235,15 @@ where
 {
     #[instrument(skip(self, input))]
     async fn create(&self, input: OctadInput) -> Result<Octad, OctadError> {
-        self.create_entity(OctadId::generate(), input).await
+        let id = OctadId::generate();
+        let _writing = self.lock_entity(&id).await;
+        self.create_entity(id, input).await
     }
 
     #[instrument(skip(self, input))]
     async fn create_with_id(&self, id: OctadId, input: OctadInput) -> Result<Octad, OctadError> {
-        // One client-keyed create at a time, so two writers choosing the same
-        // key cannot both pass the existence check.
-        let _gate = self.create_gate.lock().await;
+        // Two writers choosing the same key must not both pass the existence check.
+        let _writing = self.lock_entity(&id).await;
         if self.octads.read().await.contains_key(id.as_str()) {
             return Err(OctadError::AlreadyExists(id.to_string()));
         }
@@ -1176,6 +1265,7 @@ where
 
     #[instrument(skip(self, input))]
     async fn update(&self, id: &OctadId, input: OctadInput) -> Result<Octad, OctadError> {
+        let _writing = self.lock_entity(id).await;
         // Check if exists
         let existing = {
             let octads = self.octads.read().await;
@@ -1185,16 +1275,7 @@ where
         let existing = existing.ok_or_else(|| OctadError::NotFound(id.to_string()))?;
         let now = Timestamp::now();
         let entity_id_str = id.as_str().to_string();
-
-        // Write PENDING intent to WAL before modality writes
-        let input_payload = serde_json::to_vec(&input).unwrap_or_default();
-        self.wal_append(
-            WalOperation::Update,
-            WalModality::All,
-            &entity_id_str,
-            &input_payload,
-        )
-        .await?;
+        let input_payload = self.check_input(id, &input).await?;
 
         // Begin ACID transaction for atomic update across all modalities
         let txn_id = self.txn_manager.begin(IsolationLevel::ReadCommitted).await;
@@ -1225,6 +1306,21 @@ where
                     "Failed to acquire lock on {modality}: {e}"
                 )));
             }
+        }
+
+        // Write PENDING intent to WAL before any modality writes, once nothing but
+        // a storage failure can stop them.
+        if let Err(e) = self
+            .wal_append(
+                WalOperation::Update,
+                WalModality::All,
+                &entity_id_str,
+                &input_payload,
+            )
+            .await
+        {
+            self.txn_manager.rollback(txn_id).await.ok();
+            return Err(e);
         }
 
         let mut modality_status = existing.modality_status.clone();
@@ -1395,22 +1491,13 @@ where
             modality_status: modality_status.clone(),
         };
 
+        self.wal_commit(&entity_id_str).await?;
+
         // Update registry
         self.octads
             .write()
             .await
             .insert(id.as_str().to_string(), status.clone());
-
-        // Write COMMITTED marker to WAL and checkpoint
-        self.wal_append(
-            WalOperation::Checkpoint,
-            WalModality::All,
-            &entity_id_str,
-            b"COMMITTED",
-        )
-        .await
-        .ok();
-        self.wal_checkpoint().await.ok();
 
         info!(id = %id, version = version, "Updated octad (transaction committed)");
 
@@ -1434,6 +1521,7 @@ where
 
     #[instrument(skip(self))]
     async fn delete(&self, id: &OctadId) -> Result<(), OctadError> {
+        let _writing = self.lock_entity(id).await;
         let entity_id_str = id.as_str().to_string();
 
         // Check existence before beginning transaction
@@ -1443,10 +1531,6 @@ where
         };
 
         let existing = existing.ok_or_else(|| OctadError::NotFound(id.to_string()))?;
-
-        // Write PENDING delete intent to WAL
-        self.wal_append(WalOperation::Delete, WalModality::All, &entity_id_str, b"")
-            .await?;
 
         // Begin ACID transaction for atomic delete across all modalities
         let txn_id = self.txn_manager.begin(IsolationLevel::ReadCommitted).await;
@@ -1479,6 +1563,16 @@ where
             }
         }
 
+        // Write PENDING intent to WAL before any modality writes, once nothing but
+        // a storage failure can stop them.
+        if let Err(e) = self
+            .wal_append(WalOperation::Delete, WalModality::All, &entity_id_str, b"")
+            .await
+        {
+            self.txn_manager.rollback(txn_id).await.ok();
+            return Err(e);
+        }
+
         // Record undo entries for populated modalities so the transaction
         // manager tracks the scope of this delete for version bookkeeping.
         for modality in &populated {
@@ -1490,9 +1584,35 @@ where
 
         // Delete from each modality store
         // Note: We don't delete from temporal to preserve history
-        self.vector.delete(id.as_str()).await.ok();
-        self.document.delete(id.as_str()).await.ok();
-        self.tensor.delete(id.as_str()).await.ok();
+        let failed = |modality: &str, message: String| OctadError::ModalityError {
+            modality: modality.to_string(),
+            message: format!("delete failed: {message}"),
+        };
+        let deleted = async {
+            self.vector
+                .delete(id.as_str())
+                .await
+                .map_err(|e| failed("vector", e.to_string()))?;
+            self.document
+                .delete(id.as_str())
+                .await
+                .map_err(|e| failed("document", e.to_string()))?;
+            // Without this the text stays searchable, and returns on restart.
+            self.document
+                .commit()
+                .await
+                .map_err(|e| failed("document", e.to_string()))?;
+            self.tensor
+                .delete(id.as_str())
+                .await
+                .map_err(|e| failed("tensor", e.to_string()))?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = deleted {
+            self.txn_manager.rollback(txn_id).await.ok();
+            return Err(e);
+        }
         // Graph and semantic don't have simple delete-by-id
 
         // Commit the transaction
@@ -1502,19 +1622,10 @@ where
             )));
         }
 
+        self.wal_commit(&entity_id_str).await?;
+
         // Remove from registry only after successful commit
         self.octads.write().await.remove(id.as_str());
-
-        // Write COMMITTED marker to WAL and checkpoint
-        self.wal_append(
-            WalOperation::Checkpoint,
-            WalModality::All,
-            &entity_id_str,
-            b"COMMITTED",
-        )
-        .await
-        .ok();
-        self.wal_checkpoint().await.ok();
 
         info!(id = %id, "Deleted octad (transaction committed)");
         Ok(())

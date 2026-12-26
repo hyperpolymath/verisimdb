@@ -32,8 +32,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use redb::{Database, ReadableDatabase, TableDefinition};
-use serde_json;
+use redb::{
+    Database, DatabaseError, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
+    TableDefinition, TableError,
+};
 
 use crate::{GraphEdge, GraphError, GraphNode, GraphObject, GraphStore};
 
@@ -48,6 +50,35 @@ const OBJECT_IDX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("object_i
 
 /// Separator byte for composite keys (null byte — not valid in IRIs).
 const SEP: u8 = 0x00;
+
+/// A table of the store, opened for reading.
+type Table = ReadOnlyTable<&'static [u8], &'static [u8]>;
+
+/// Open or create a database, verifying the checksum of everything in it.
+///
+/// redb trusts a file by default: damaged data is returned as if it were sound,
+/// and a table whose name is damaged seems never to have been written. A damaged
+/// file is refused here without being written to. After a crash redb falls back
+/// to the last commit that is whole, as it does without this check.
+fn open_checked(path: &Path) -> Result<Database, DatabaseError> {
+    Database::builder()
+        .set_check_integrity_on_open(true)
+        .create(path)
+}
+
+/// Open a table, or return `None` if nothing has been written to it yet.
+///
+/// Any other failure is an error: read as "no data", it would hide the data.
+fn open_table(
+    txn: &ReadTransaction,
+    definition: TableDefinition<&'static [u8], &'static [u8]>,
+) -> Result<Option<Table>, GraphError> {
+    match txn.open_table(definition) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(GraphError::StoreError(format!("open table: {e}"))),
+    }
+}
 
 /// A persistent graph store backed by redb.
 ///
@@ -90,8 +121,29 @@ impl RedbGraphStore {
                 .map_err(|e| GraphError::StoreError(format!("create dirs: {e}")))?;
         }
 
-        let db = Database::create(&path)
-            .map_err(|e| GraphError::StoreError(format!("open redb: {e}")))?;
+        let db = open_checked(&path).map_err(|e| match e {
+            // redb checks the format before it writes anything.
+            DatabaseError::UpgradeRequired(found) => GraphError::StoreError(format!(
+                "{} was written by an older version, in redb file format {found}, which this \
+                 version cannot read. The file has not been changed: open it with the version \
+                 that wrote it",
+                path.display()
+            )),
+            DatabaseError::Storage(redb::StorageError::Corrupted(what)) => GraphError::StoreError(
+                format!("{} is damaged and was not opened: {what}", path.display()),
+            ),
+            e => GraphError::StoreError(format!("open redb at {}: {e}", path.display())),
+        })?;
+
+        // Nothing is read until the first request, so find an unusable table now.
+        let txn = db
+            .begin_read()
+            .map_err(|e| GraphError::StoreError(format!("read txn: {e}")))?;
+        for table in [TRIPLES, SUBJECT_IDX, OBJECT_IDX] {
+            open_table(&txn, table)
+                .map_err(|e| GraphError::StoreError(format!("{}: {e}", path.display())))?;
+        }
+        drop(txn);
 
         Ok(Self {
             db: Arc::new(db),
@@ -161,21 +213,19 @@ impl RedbGraphStore {
     /// then look up the corresponding edges in the triples table.
     fn scan_index_for_edges(
         db: &Database,
-        index_table: TableDefinition<&[u8], &[u8]>,
+        index_table: TableDefinition<&'static [u8], &'static [u8]>,
         iri: &str,
     ) -> Result<Vec<GraphEdge>, GraphError> {
         let txn = db
             .begin_read()
             .map_err(|e| GraphError::StoreError(format!("read txn: {e}")))?;
 
-        let idx = match txn.open_table(index_table) {
-            Ok(t) => t,
-            Err(_) => return Ok(Vec::new()),
+        let Some(idx) = open_table(&txn, index_table)? else {
+            return Ok(Vec::new());
         };
 
-        let triples = match txn.open_table(TRIPLES) {
-            Ok(t) => t,
-            Err(_) => return Ok(Vec::new()),
+        let Some(triples) = open_table(&txn, TRIPLES)? else {
+            return Ok(Vec::new());
         };
 
         let prefix = Self::iri_prefix(iri);
@@ -293,16 +343,17 @@ impl GraphStore for RedbGraphStore {
                 .begin_read()
                 .map_err(|e| GraphError::StoreError(format!("read txn: {e}")))?;
 
-            let table = match txn.open_table(TRIPLES) {
-                Ok(t) => t,
-                Err(_) => return Ok(false),
+            let Some(table) = open_table(&txn, TRIPLES)? else {
+                return Ok(false);
             };
 
-            match table.get(tkey.as_slice()) {
-                Ok(Some(_)) => Ok(true),
-                Ok(None) => Ok(false),
-                Err(e) => Err(GraphError::StoreError(format!("exists check: {e}"))),
-            }
+            // Bound to a name because the guard borrows `table`, and a temporary
+            // in the final expression would outlive it.
+            let found = match table.get(tkey.as_slice()) {
+                Ok(value) => value.is_some(),
+                Err(e) => return Err(GraphError::StoreError(format!("exists check: {e}"))),
+            };
+            Ok(found)
         })
         .await
         .map_err(|e| GraphError::StoreError(format!("task join: {e}")))?
