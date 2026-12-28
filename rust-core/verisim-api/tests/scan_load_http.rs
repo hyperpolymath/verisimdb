@@ -224,8 +224,8 @@ async fn load(dir: &Path, server: &str) -> Output {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_loads_reports_and_exits_by_outcome() {
-    let server = start().await;
     let dir = cli_dir("load");
+    let server = start(&dir.join("data")).await;
     std::fs::write(dir.join("scans/panll.json"), r#"{"weak_points":[]}"#).expect("scan");
 
     let out = load(&dir, &server).await;
