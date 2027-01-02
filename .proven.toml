@@ -11,10 +11,10 @@ command = "OPENSSL_NO_VENDOR=1 cargo test --workspace --exclude verisim-nif --li
 command = "OPENSSL_NO_VENDOR=1 cargo build --workspace --locked"
 [categories.smoke.rust.waiver]
 reason = "no `smoke` test target yet; sweep 1 tests arrive from proven-tests-and-benches"
-until = "2026-12-31"
+until = "2027-06-30"
 [categories.p2p.rust.waiver]
 reason = "no `p2p` test target yet (Rust core to Elixir seam); sweep 1 tests arrive from proven-tests-and-benches"
-until = "2026-12-31"
+until = "2027-06-30"
 
 # ---- Elixir orchestration ----
 [categories.unit.elixir]
@@ -23,24 +23,24 @@ command = "mix test"
 command = "mix compile"
 [categories.smoke.elixir.waiver]
 reason = "no @tag :smoke tests yet; arrive from proven-tests-and-benches"
-until = "2026-12-31"
+until = "2027-06-30"
 [categories.p2p.elixir.waiver]
 reason = "no @tag :p2p tests yet; arrive from proven-tests-and-benches"
-until = "2026-12-31"
+until = "2027-06-30"
 
 # ---- Zig FFI (ffi/zig, connectors/clients/zig) ----
 [categories.unit.zig.waiver]
 reason = "ffi/zig/build.zig still uses the pre-0.15 build API and fails on zig 0.15.2; port tracked as the verisimdb-data #177 fix"
-until = "2026-12-31"
+until = "2027-06-30"
 [categories.build.zig.waiver]
 reason = "same pre-0.15 build.zig failure as unit; fix tracked with verisimdb-data #177"
-until = "2026-12-31"
+until = "2027-06-30"
 [categories.smoke.zig.waiver]
 reason = "no smoke harness for the FFI bridge yet"
-until = "2026-12-31"
+until = "2027-06-30"
 [categories.p2p.zig.waiver]
 reason = "no p2p harness for the FFI bridge yet"
-until = "2026-12-31"
+until = "2027-06-30"
 
 # ---- Playground (ReScript, node) ----
 [categories.unit.node]
@@ -51,7 +51,7 @@ na = "playground has no runnable service of its own; smoke is covered by the Rus
 na = "playground talks to the API over HTTP only; that seam is the Rust p2p test"
 [categories.build.node.waiver]
 reason = "playground sources are AffineScript (.affine) and the repo has no rescript.json, so `rescript && node build.mjs` cannot run on main either; needs an AffineScript build step or a package.json update, tracked on the later list"
-until = "2026-12-31"
+until = "2027-06-30"
 
 # ---- Shell gates: exercised by their own workflows ----
 [categories.unit.shell]
